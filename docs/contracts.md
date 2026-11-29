@@ -27,6 +27,34 @@ The vault evaluates a multi-asset seizure against the position before the first 
 - Read positions with `get_positions_page(offset, limit)`. The maximum page size is 64. Offset pagination reflects the current active index. Use a consistent ledger snapshot or reconcile changes when scanning across ledgers. Each user has a separate slot and reverse lookup. Closing a position moves the final user into the vacated slot. The older full-list getters assemble the whole index and can exceed the read budget on large deployments.
 - Token issuer freezes and clawbacks can impair custody. Confirm issuer policy and reconcile vault token balances against recorded collateral before resuming a restricted asset. The protocol has no automatic shortfall compensation.
 
+## Composability and upgrade risks
+
+The vault, pool, oracle, liquidation engine, and token contracts are separate
+trust boundaries. Every configured dependency address must be verified before
+initialization and after an upgrade; a malicious or incompatible replacement
+can return false health data, reject settlement, or redirect token transfers.
+Dependency rotation is admin-controlled and should be simulated with zero-debt
+and active-position cases before submission.
+
+Cross-contract calls are external call boundaries. Soroban rolls back the whole
+transaction when a nested call fails, but callers must still validate returned
+values and authorization context. Keep state changes and authorization checks
+around nested calls deliberate, and do not add callbacks that can reenter
+mutating paths without a clear invariant. Token transfers, oracle reads, pool
+permission checks, and liquidation settlement should remain fail-closed.
+The native integration suites exercise these boundaries with real contract
+instances, including vault/pool borrowing and repayment, engine settlement, and
+rejection of an unauthorized liquidation engine (`test_pool_integration` and
+`test_engine_integration`).
+
+Upgrading one contract without coordinating its clients can break generated
+bindings, method signatures, decimal conventions, storage schemas, or dependency
+guards. Upgrade the vault, pool, engine, and oracle as a tested compatibility
+set; verify executable and storage versions; and complete any migration before
+resuming deposits, borrowing, or liquidation. Provider and token contracts are
+external dependencies and can change behavior independently, so monitor their
+precision, availability, issuer policy, and freshness assumptions.
+
 Run `make check` locally. For settlement against compiled release artifacts, run `make test-wasm`.
 
 ## Vault upgrades and index migration

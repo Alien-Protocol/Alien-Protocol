@@ -1,9 +1,10 @@
 # Caatinga deployment workflow
 
-The root `caatinga.config.ts` registers the five deployable Soroban contracts and
-uses the Rust workspace as one build root. Caatinga records testnet contract IDs
-and WASM hashes in the tracked `caatinga.artifacts.json`. It does not replace the
-contracts' initialization or risk configuration.
+The root `caatinga.config.ts` registers the five deployable Soroban contracts,
+declares their deployment dependencies, and uses the Rust workspace as one build
+root. Its `postDeploy` hooks initialize and wire the four protocol contracts
+after all contract IDs are available. Caatinga records testnet contract IDs and
+WASM hashes in the tracked `caatinga.artifacts.json`.
 
 The current testnet addresses and WASM hashes are in the [deployment record](deployment.md).
 
@@ -39,10 +40,11 @@ scripts/deploy-testnet.sh alien-testnet-deployer GCJGOM2HPJGHEAGVFGIFN7SVTGWOZIH
 ```
 
 Commit the updated `caatinga.artifacts.json`. The deploy command creates all
-five contract instances. The factory is available for the separate atomic
-deployment path described in [contract operations](contracts.md); the Caatinga
-path deploys protocol instances directly. Their constructors bind the admin
-identity, but they are not initialized until the calls below succeed.
+five contract instances and then runs the configured post-deploy hooks. The
+factory is available for the separate atomic deployment path described in
+[contract operations](contracts.md); the Caatinga path deploys protocol
+instances directly. Their constructors bind the admin identity before the
+wiring hooks initialize the dependencies.
 
 Obtain the four protocol IDs from `caatinga.artifacts.json`:
 
@@ -54,23 +56,24 @@ ENGINE=$(jq -r '.networks.testnet.contracts["liquidation-engine"].contractId' ca
 ADMIN=$(stellar keys address alice)
 ```
 
-Set `BORROW_ASSET` to the verified Stellar token contract ID for the seven-decimal
-quote asset. Choose an oracle freshness window and interest rate for the target
-deployment. These example values are for testnet setup only.
+The configured wiring uses the testnet provider addresses and a seven-decimal
+quote-asset example. Review the `borrow_asset` value in `caatinga.config.ts` and
+replace it with the verified quote-token contract for the target network before
+submitting a deployment. Choose an oracle freshness window and interest rate for
+the target deployment.
 
 ```bash
-BORROW_ASSET=C... # replace with the verified token contract ID
-PROVIDERS='{"redstone":"CBIHT4HVRIT5OMVLSXZ44J2ZAXYBDDGOSCN3LTN2DOC6SWHDS5IP6BK3","reflector":"CCYOZJCOPG34LLQQ7N24YXBM7LL62R7ONMZ3G6WZAAYPB5OYKOMJRN63"}'
-ctg invoke oracle-adapter.initialize --network testnet --source alice --admin "$ADMIN" --staleness_threshold 3600 --providers "$PROVIDERS"
-ctg invoke collateral-vault.initialize --network testnet --source alice --admin "$ADMIN" --lending_pool "$POOL" --oracle "$ORACLE" --liquidation_engine "$ENGINE"
-ctg invoke lending-pool.initialize --network testnet --source alice --admin "$ADMIN" --vault "$VAULT" --oracle "$ORACLE" --borrow_asset "$BORROW_ASSET" --interest_rate_bps 500
-ctg invoke liquidation-engine.initialize --network testnet --source alice --admin "$ADMIN" --vault "$VAULT" --pool "$POOL" --oracle "$ORACLE"
+# On a fresh deployment, `ctg deploy` runs the four postDeploy hooks. To rerun
+# them explicitly after reviewing the artifacts, use:
+ctg wire --network testnet --source alice
 ```
 
-The initialization calls use the deployed contract IDs stored by Caatinga.
-Check `get_admin` and each contract's dependency getters, then configure price
-feeds, authorized publishers, collateral assets, and their risk parameters as
-described in [contract operations](contracts.md) before accepting deposits.
+The hooks use deployed contract IDs from `caatinga.artifacts.json`. Check
+`get_admin` and each contract's dependency getters, then configure price feeds,
+authorized publishers, collateral assets, and risk parameters as described in
+[contract operations](contracts.md) before accepting deposits. Initialization is
+one-time; do not rerun `ctg wire` against already initialized instances unless
+the hooks have been adjusted for the intended migration.
 
 ```bash
 npm run contracts:smoke -- --source alice

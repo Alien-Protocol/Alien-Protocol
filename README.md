@@ -37,6 +37,7 @@
   <a href="#-about">About</a> •
   <a href="#-architecture">Architecture</a> •
   <a href="#-getting-started">Getting started</a> •
+  <a href="#-test-coverage">Test coverage</a> •
   <a href="#-contributing">Contributing</a> •
   <a href="#-license">License</a>
 </p>
@@ -101,9 +102,13 @@ The diagram represents the target protocol flow. Individual modules are being co
 - Deposit, withdrawal, valuation, and collateral-seizure flows.
 - Liquidity supply, borrowing, repayment, and debt accrual in the lending pool.
 - Position health checks, `liquidate`/`is_liquidatable`, and a partial liquidation solver in the liquidation engine.
+- Real cross-contract composition across the vault, lending pool, oracle adapter, liquidation engine, and token contracts.
 - Administrative pause and role-transfer controls.
-- Oracle price publication with staleness validation.
-- RedStone push- and pull-model oracle integration.
+- Oracle price publication with staleness validation and fail-closed reads.
+- RedStone pull- and push-model integrations with per-asset RedStone → Reflector fallback.
+- SEP-0040-compatible Reflector and RedStone feed clients.
+- Per-asset decimal normalization, timestamp validation, and provider response validation.
+- Adversarial oracle tests covering stale/future data, malformed responses, fallback ordering, authorization, and invalid configurations.
 - Native contract tests and automated formatting, linting, build, and test checks.
 
 ## 🚀 Getting started
@@ -153,13 +158,32 @@ The Stellar CLI builds every contract crate in the workspace, uses the release p
 
 ## 🧪 Quality checks
 
-Run `make check` to check formatting, lint the workspace, run native tests, build the deployment factory and all four protocol WASMs and exercise their settlement flow in the local Soroban host. Run `make test-wasm` for the compiled-contract suite alone.
+Run `make check` to check formatting, lint the workspace, run native tests, build the deployment factory and all four protocol WASMs and exercise their settlement flow in the local Soroban host. The Caatinga configuration declares deployment dependencies and post-deploy wiring hooks; use `ctg wire` to replay wiring on a fresh deployment. Run `make test-wasm` for the compiled-contract suite alone.
 
 The operations guide covers initialization order, quote units, authorization, risk parameters, pause controls and storage lifetime. The work queue lists outstanding release decisions. [Contract operations](docs/contracts.md) · [Work queue](docs/TODO.md)
 
 To build, deploy, and track contract addresses with Caatinga, follow the [Caatinga testnet workflow](docs/caatinga.md). The [testnet deployment record](docs/deployment.md) lists the current contract addresses and WASM hashes.
 
 The oracle adapter's per-asset provider fallback and migration procedure are described in [oracle source fallback](docs/oracle-sources.md).
+
+Detailed provider addresses, initialization, per-asset feed mapping, fallback
+rules, and Stellar Lab examples are maintained in [oracle source fallback](docs/oracle-sources.md).
+
+### Test coverage
+
+The workspace currently contains native tests for each contract:
+
+| Contract | Tests | Primary coverage |
+| --- | ---: | --- |
+| `oracle-adapter` | 88 | Provider fallback, freshness, decimals, authorization, malformed responses, RedStone pull/push paths |
+| `collateral-vault` | 170 | Deposits, withdrawals, collateral configuration, valuation, seizure, pause and authorization |
+| `lending-pool` | 72 | Supply, borrowing, repayment, debt accrual, limits and authorization |
+| `liquidation-engine` | 60 | Health checks, liquidation eligibility, partial liquidation and settlement |
+| `deployment-factory` | 1 | Deployment and initialization flow |
+| `shared` | 27 | Shared math, types, errors and protocol helpers |
+
+Run `cargo test --workspace --all-features` to execute the complete suite. The
+counts above are test-case counts, not a percentage code-coverage report.
 
 ## 📁 Repository structure
 
@@ -174,7 +198,7 @@ Alien-Protocol/
 │   ├── collateral-vault/     # Collateral custody and positions
 │   ├── lending-pool/         # Borrowing and liquidity
 │   ├── liquidation-engine/   # Unhealthy-position liquidation
-│   ├── oracle-adapter/       # Price feeds and RedStone integration
+│   ├── oracle-adapter/       # RedStone/Reflector feeds and fallback logic
 │   └── shared/               # Shared protocol primitives
 ├── docs/
 │   ├── arch.md               # Architecture documentation
