@@ -303,8 +303,8 @@ fn only_constructor_owner_can_initialize() {
     let id = env.register(crate::OracleContract, (&owner,));
     let client = OracleContractClient::new(&env, &id);
     assert!(client
-        .try_initialize(&Address::generate(&env), &60)
+        .try_initialize(&Address::generate(&env), &60, &soroban_sdk::Map::new(&env))
         .is_err());
-    client.initialize(&owner, &60);
+    client.initialize(&owner, &60, &soroban_sdk::Map::new(&env));
     assert_eq!(client.get_admin(), Some(owner));
 }

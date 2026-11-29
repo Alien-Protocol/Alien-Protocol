@@ -119,7 +119,7 @@ fn test_initialize_requires_admin_auth() {
     let contract_id = env.register(OracleContract, (&admin,));
     let client = OracleContractClient::new(&env, &contract_id);
 
-    let result = client.try_initialize(&admin, &300);
+    let result = client.try_initialize(&admin, &300, &soroban_sdk::Map::new(&env));
     assert!(result.is_err());
 }
 
@@ -130,7 +130,10 @@ fn initialize_rejects_zero_freshness_window() {
     let admin = Address::generate(&env);
     let oracle = OracleContractClient::new(&env, &env.register(OracleContract, (&admin,)));
 
-    let error = oracle.try_initialize(&admin, &0).unwrap_err().unwrap();
+    let error = oracle
+        .try_initialize(&admin, &0, &soroban_sdk::Map::new(&env))
+        .unwrap_err()
+        .unwrap();
     assert_eq!(
         error,
         soroban_sdk::Error::from_contract_error(OracleError::InvalidThreshold as u32)

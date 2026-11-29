@@ -16,7 +16,6 @@ pub fn write_prices(
     feed_ids: Vec<Symbol>,
     payload: Bytes,
 ) -> Result<(), OracleError> {
-    // Authenticate caller (same as set_price)
     let admin = match crate::storage::get_admin(&env) {
         Some(addr) => addr,
         None => return Err(OracleError::NotInitialized),

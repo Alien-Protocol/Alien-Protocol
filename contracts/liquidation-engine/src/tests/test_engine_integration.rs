@@ -76,7 +76,7 @@ fn setup() -> TestSetup {
     });
     let oracle = OracleContractClient::new(&env, &oracle_id);
 
-    oracle.initialize(&admin, &60);
+    oracle.initialize(&admin, &60, &soroban_sdk::Map::new(&env));
 
     let vault_id = register_contract(&env, &admin, "collateral_vault", || {
         env.register(VaultContract, (&admin,))

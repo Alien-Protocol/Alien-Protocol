@@ -60,7 +60,8 @@ deployment. These example values are for testnet setup only.
 
 ```bash
 BORROW_ASSET=C... # replace with the verified token contract ID
-ctg invoke oracle-adapter.initialize --network testnet --source alice --admin "$ADMIN" --staleness_threshold 3600
+PROVIDERS='{"redstone":"CBIHT4HVRIT5OMVLSXZ44J2ZAXYBDDGOSCN3LTN2DOC6SWHDS5IP6BK3","reflector":"CCYOZJCOPG34LLQQ7N24YXBM7LL62R7ONMZ3G6WZAAYPB5OYKOMJRN63"}'
+ctg invoke oracle-adapter.initialize --network testnet --source alice --admin "$ADMIN" --staleness_threshold 3600 --providers "$PROVIDERS"
 ctg invoke collateral-vault.initialize --network testnet --source alice --admin "$ADMIN" --lending_pool "$POOL" --oracle "$ORACLE" --liquidation_engine "$ENGINE"
 ctg invoke lending-pool.initialize --network testnet --source alice --admin "$ADMIN" --vault "$VAULT" --oracle "$ORACLE" --borrow_asset "$BORROW_ASSET" --interest_rate_bps 500
 ctg invoke liquidation-engine.initialize --network testnet --source alice --admin "$ADMIN" --vault "$VAULT" --pool "$POOL" --oracle "$ORACLE"

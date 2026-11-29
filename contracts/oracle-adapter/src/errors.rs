@@ -24,4 +24,5 @@ pub enum OracleError {
     AssetFeedNotFound = 18,
     InvalidSigner = 19,
     MappedAsset = 20,
+    InvalidSourceConfig = 21,
 }

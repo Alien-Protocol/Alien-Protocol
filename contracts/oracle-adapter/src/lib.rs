@@ -1,28 +1,24 @@
 #![no_std]
 
-// RedStone's processor APIs are expressed in terms of `alloc` collections (`alloc::vec::Vec`,
-// `alloc::vec!`) and this crate is `no_std`, so the `alloc` crate must be linked explicitly.
-// It is the only allocator entry point in the crate; Soroban collection types (`soroban_sdk::Vec`)
-// are used everywhere else, which keeps the WASM footprint minimal.
 extern crate alloc;
 
-use soroban_sdk::{contract, contractimpl, Address, Bytes, Env, Symbol, Vec};
+use soroban_sdk::{contract, contractimpl, Address, Bytes, Env, Map, Symbol, Vec};
 
 mod errors;
 pub use errors::OracleError;
+pub mod sep40;
+mod sources;
 
 pub(crate) mod events;
 pub mod oracle;
 pub(crate) mod storage;
 mod types;
 
-pub use types::{DataKey, PriceData};
+pub use types::{DataKey, PriceData, PriceSource, RedStoneFeed, Sep40Asset, SourceConfig};
 
 #[contract]
 pub struct OracleContract;
 
-/// Load the admin address or panic with `NotInitialized` if the contract has not been initialized.
-/// This is the single source of truth for the admin-load block across all panicking entry points.
 fn admin_or_panic(env: &Env) -> Address {
     match storage::get_admin(env) {
         Some(addr) => addr,
@@ -36,7 +32,12 @@ impl OracleContract {
         shared::bind_initializer(&env, &admin);
     }
 
-    pub fn initialize(env: Env, admin: Address, staleness_threshold: u64) {
+    pub fn initialize(
+        env: Env,
+        admin: Address,
+        staleness_threshold: u64,
+        providers: Map<Symbol, Address>,
+    ) {
         if storage::is_initialized(&env) {
             soroban_sdk::panic_with_error!(&env, OracleError::AlreadyInitialized);
         }
@@ -47,6 +48,8 @@ impl OracleContract {
         if staleness_threshold == 0 {
             soroban_sdk::panic_with_error!(&env, OracleError::InvalidThreshold);
         }
+        sources::store_providers(&env, &providers)
+            .unwrap_or_else(|err| soroban_sdk::panic_with_error!(&env, err));
         storage::set_admin(&env, &admin);
         storage::set_staleness_threshold(&env, staleness_threshold);
         storage::set_paused(&env, false);
@@ -55,6 +58,18 @@ impl OracleContract {
             staleness_threshold,
         }
         .publish(&env);
+    }
+
+    pub fn get_providers(env: Env) -> Map<Symbol, Address> {
+        sources::get_providers(&env)
+    }
+
+    /// Add or replace a named provider; named asset sources follow the update.
+    pub fn set_provider(env: Env, name: Symbol, address: Address) -> Result<(), OracleError> {
+        admin_or_panic(&env).require_auth();
+        let mut providers = sources::get_providers(&env);
+        providers.set(name, address);
+        sources::store_providers(&env, &providers)
     }
 
     pub fn set_asset_feed(
@@ -87,6 +102,9 @@ impl OracleContract {
     }
 
     pub fn get_price(env: Env, asset: Address) -> Option<PriceData> {
+        if let Some(config) = sources::get_sources(&env, &asset) {
+            return sources::resolve(&env, &config);
+        }
         if let Some(feed_id) = storage::get_asset_feed(&env, &asset) {
             oracle::storage::get_feed_price(&env, &feed_id)
         } else {
@@ -95,6 +113,9 @@ impl OracleContract {
     }
 
     pub fn is_price_fresh(env: Env, asset: Address) -> bool {
+        if sources::get_sources(&env, &asset).is_some() {
+            return Self::get_price(env, asset).is_some();
+        }
         let mapped = storage::get_asset_feed(&env, &asset).is_some();
         let price_data = match Self::get_price(env.clone(), asset) {
             Some(data) => data,
@@ -124,14 +145,48 @@ impl OracleContract {
     }
 
     pub fn get_price_or_fail(env: Env, asset: Address) -> PriceData {
+        let configured_sources = sources::get_sources(&env, &asset).is_some();
         let price = match Self::get_price(env.clone(), asset.clone()) {
             Some(price) => price,
             None => soroban_sdk::panic_with_error!(&env, OracleError::PriceNotFound),
         };
-        if !Self::is_price_fresh(env.clone(), asset) {
+        if !configured_sources && !Self::is_price_fresh(env.clone(), asset) {
             soroban_sdk::panic_with_error!(&env, OracleError::StalePrice);
         }
         price
+    }
+
+    /// Configure an ordered per-asset fallback list. `target_decimals` must
+    /// equal the vault's `oracle_price_decimals` for this asset.
+    pub fn set_price_sources(
+        env: Env,
+        caller: Address,
+        asset: Address,
+        target_decimals: u32,
+        sources: Vec<PriceSource>,
+    ) -> Result<(), OracleError> {
+        sources::set_sources(&env, &caller, &asset, target_decimals, &sources)
+    }
+
+    /// Default RWA order: RedStone first, then Reflector.
+    pub fn set_rwa_feed(
+        env: Env,
+        asset: Address,
+        target_decimals: u32,
+        redstone: RedStoneFeed,
+        reflector: Sep40Asset,
+    ) -> Result<(), OracleError> {
+        let admin = admin_or_panic(&env);
+        let sources = soroban_sdk::vec![
+            &env,
+            PriceSource::RedStone(redstone),
+            PriceSource::Reflector(reflector)
+        ];
+        sources::set_sources(&env, &admin, &asset, target_decimals, &sources)
+    }
+
+    pub fn get_price_sources(env: Env, asset: Address) -> Option<SourceConfig> {
+        sources::get_sources(&env, &asset)
     }
 
     pub fn set_price(env: Env, caller: Address, asset: Address, price: i128, timestamp: u64) {
@@ -159,16 +214,12 @@ impl OracleContract {
             soroban_sdk::panic_with_error!(&env, OracleError::InvalidTimestamp);
         }
 
-        // Reject timestamps that are not strictly newer than the last stored price.
-        // This prevents feeders from overwriting a fresh price with stale data.
         if let Some(existing) = storage::get_price(&env, &asset) {
             if timestamp <= existing.timestamp {
                 soroban_sdk::panic_with_error!(&env, OracleError::InvalidTimestamp);
             }
         }
 
-        // Reject timestamps that lie in the future relative to the current ledger.
-        // A price whose timestamp exceeds ledger time is fabricated data.
         if timestamp > env.ledger().timestamp() {
             soroban_sdk::panic_with_error!(&env, OracleError::InvalidTimestamp);
         }

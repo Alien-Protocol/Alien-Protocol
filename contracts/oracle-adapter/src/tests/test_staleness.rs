@@ -36,7 +36,7 @@ fn test_set_staleness_threshold_non_admin_fails() {
     let client = OracleContractClient::new(&env, &contract_id);
 
     env.mock_all_auths();
-    client.initialize(&admin, &300);
+    client.initialize(&admin, &300, &soroban_sdk::Map::new(&env));
     env.set_auths(&[]);
 
     let result = client.try_set_staleness_threshold(&500_u64);

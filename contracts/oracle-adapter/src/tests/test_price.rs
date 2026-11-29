@@ -17,7 +17,7 @@ fn setup_env_mock_all_auths() -> (Env, OracleContractClient<'static>, Address) {
     let contract_id = env.register(OracleContract, (&admin,));
     let client = OracleContractClient::new(&env, &contract_id);
 
-    client.initialize(&admin, &300);
+    client.initialize(&admin, &300, &soroban_sdk::Map::new(&env));
 
     (env, client, admin)
 }
@@ -32,7 +32,7 @@ fn setup_env_no_mock_auths() -> (Env, OracleContractClient<'static>, Address) {
     let client = OracleContractClient::new(&env, &contract_id);
 
     env.mock_all_auths();
-    client.initialize(&admin, &300);
+    client.initialize(&admin, &300, &soroban_sdk::Map::new(&env));
     env.set_auths(&[]);
 
     (env, client, admin)

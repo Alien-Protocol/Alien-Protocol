@@ -21,22 +21,41 @@
           }
         },
         "oracle-adapter": {
-          "contractId": "CA3A7ZB7YXWWMNROIWAM6GX74HQPKSST6RQHAESRWI37KVOZG7SDJ5AU",
-          "wasmHash": "ec58bdb3c90fcee2154e3e620ca34012718ddd72b3cdced5f65d92533570d973",
-          "deployedAt": "2026-11-28T09:34:41.039Z",
+          "contractId": "CA3WBNRY5PWH3T4AGAW2ZVPUGHV2CO3NXFURHPCPPBWBLOABHFEZW33D",
+          "wasmHash": "282a74a75162c681b5acb9567d38641a2fc84c61693e6a247f2bd907f0c7d95b",
+          "deployedAt": "2026-11-28T17:56:37.335Z",
           "sourcePath": "./contracts/oracle-adapter",
           "wasmPath": "./target/wasm32v1-none/release/oracle_adapter.wasm",
           "dependencies": [],
           "resolvedDeployArgs": {
             "admin": "GCJGOM2HPJGHEAGVFGIFN7SVTGWOZIH27E7JL7Q4D4VVIC4NZ7UK2VRK"
           },
+          "history": [
+            {
+              "contractId": "CA3A7ZB7YXWWMNROIWAM6GX74HQPKSST6RQHAESRWI37KVOZG7SDJ5AU",
+              "wasmHash": "ec58bdb3c90fcee2154e3e620ca34012718ddd72b3cdced5f65d92533570d973",
+              "deployedAt": "2026-11-28T09:34:41.039Z",
+              "supersededAt": "2026-11-28T17:56:37.335Z",
+              "reason": "force-redeploy",
+              "upgradeType": "new-contract",
+              "metadata": {
+                "gitCommit": "d0cbeed37b93791d833610b1c862e108f7e2f51c",
+                "rustcVersion": "rustc 1.94.1 (e408947bf 2026-03-25)",
+                "caatingaVersion": "3.14.0",
+                "network": "testnet",
+                "timestamp": "2026-11-28T09:34:41.038Z",
+                "checksum": "ec58bdb3c90fcee2154e3e620ca34012718ddd72b3cdced5f65d92533570d973"
+              }
+            }
+          ],
+          "upgradeStrategy": "redeploy",
           "metadata": {
-            "gitCommit": "d0cbeed37b93791d833610b1c862e108f7e2f51c",
+            "gitCommit": "54cbe97b0e94f4983db197f1545b8f2a2d210035",
             "rustcVersion": "rustc 1.94.1 (e408947bf 2026-03-25)",
             "caatingaVersion": "3.14.0",
             "network": "testnet",
-            "timestamp": "2026-11-28T09:34:41.038Z",
-            "checksum": "ec58bdb3c90fcee2154e3e620ca34012718ddd72b3cdced5f65d92533570d973"
+            "timestamp": "2026-11-28T17:56:37.333Z",
+            "checksum": "282a74a75162c681b5acb9567d38641a2fc84c61693e6a247f2bd907f0c7d95b"
           }
         },
         "lending-pool": {

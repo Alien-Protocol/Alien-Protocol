@@ -159,6 +159,8 @@ The operations guide covers initialization order, quote units, authorization, ri
 
 To build, deploy, and track contract addresses with Caatinga, follow the [Caatinga testnet workflow](docs/caatinga.md). The [testnet deployment record](docs/deployment.md) lists the current contract addresses and WASM hashes.
 
+The oracle adapter's per-asset provider fallback and migration procedure are described in [oracle source fallback](docs/oracle-sources.md).
+
 ## 📁 Repository structure
 
 ```text

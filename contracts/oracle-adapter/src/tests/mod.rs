@@ -13,7 +13,7 @@ pub(crate) fn setup_env() -> (Env, OracleContractClient<'static>, Address) {
     let contract_id = env.register(OracleContract, (&admin,));
     let client = OracleContractClient::new(&env, &contract_id);
 
-    client.initialize(&admin, &300);
+    client.initialize(&admin, &300, &soroban_sdk::Map::new(&env));
 
     (env, client, admin)
 }
@@ -28,7 +28,7 @@ fn test_initialize_success() {
     let contract_id = env.register(OracleContract, (&admin,));
     let client = OracleContractClient::new(&env, &contract_id);
 
-    client.initialize(&admin, &300);
+    client.initialize(&admin, &300, &soroban_sdk::Map::new(&env));
 
     let asset = Address::generate(&env);
     client.set_price(&admin, &asset, &100, &1000);
@@ -46,7 +46,7 @@ fn test_initialize_emits_event() {
     let client = OracleContractClient::new(&env, &contract_id);
 
     env.mock_all_auths();
-    client.initialize(&admin, &300);
+    client.initialize(&admin, &300, &soroban_sdk::Map::new(&env));
 
     let last_event = env.events().all().last().unwrap();
     assert_eq!(last_event.0, client.address);
@@ -56,8 +56,8 @@ fn test_initialize_emits_event() {
 
 #[test]
 fn test_initialize_twice_fails() {
-    let (_env, client, admin) = setup_env();
-    let result = client.try_initialize(&admin, &300);
+    let (env, client, admin) = setup_env();
+    let result = client.try_initialize(&admin, &300, &soroban_sdk::Map::new(&env));
     assert!(result.is_err());
     let err = result.err().unwrap().unwrap();
     assert_eq!(
@@ -72,4 +72,5 @@ mod test_get_price_or_fail;
 mod test_pause;
 pub mod test_price;
 pub mod test_redstone;
+mod test_sources;
 pub mod test_staleness;

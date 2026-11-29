@@ -16,7 +16,7 @@ fn setup_env() -> (Env, OracleContractClient<'static>, Address) {
     let contract_id = env.register(OracleContract, (&admin,));
     let client = OracleContractClient::new(&env, &contract_id);
 
-    client.initialize(&admin, &300);
+    client.initialize(&admin, &300, &soroban_sdk::Map::new(&env));
 
     (env, client, admin)
 }
