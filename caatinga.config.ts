@@ -62,9 +62,9 @@ export default defineConfig({
       method: "initialize",
       args: {
         admin: "${source.address}",
-        lending_pool: "${contracts.lending-pool.contractId}",
-        oracle: "${contracts.oracle-adapter.contractId}",
-        liquidation_engine: "${contracts.liquidation-engine.contractId}",
+        lending_pool: "\\${contracts.lending-pool.contractId}",
+        oracle: "\\${contracts.oracle-adapter.contractId}",
+        liquidation_engine: "\\${contracts.liquidation-engine.contractId}",
       },
     },
     {
@@ -72,11 +72,11 @@ export default defineConfig({
       method: "initialize",
       args: {
         admin: "${source.address}",
-        vault: "${contracts.collateral-vault.contractId}",
-        oracle: "${contracts.oracle-adapter.contractId}",
+        vault: "\\${contracts.collateral-vault.contractId}",
+        oracle: "\\${contracts.oracle-adapter.contractId}",
         // Replace with the verified seven-decimal quote-token contract for the
         // target network before running `ctg deploy` or `ctg wire`.
-        borrow_asset: "CD4KFB23CQLJ47RIPESVBTQ444R75M6QVEZULWXHHFYYZT7SS2VGXOPW",
+        borrow_asset: "\\CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
         interest_rate_bps: 500,
       },
     },
@@ -85,9 +85,9 @@ export default defineConfig({
       method: "initialize",
       args: {
         admin: "${source.address}",
-        vault: "${contracts.collateral-vault.contractId}",
-        pool: "${contracts.lending-pool.contractId}",
-        oracle: "${contracts.oracle-adapter.contractId}",
+        vault: "\\${contracts.collateral-vault.contractId}",
+        pool: "\\${contracts.lending-pool.contractId}",
+        oracle: "\\${contracts.oracle-adapter.contractId}",
       },
     },
   ],
