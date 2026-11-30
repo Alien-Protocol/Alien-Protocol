@@ -539,6 +539,18 @@ fn test_set_admin_authorizes_before_collision_validation() {
 }
 
 #[test]
+fn test_public_calculation_wrappers() {
+    let (env, contract_id, _admin) = create_test_env_and_contract();
+    let client = LiquidationContractClient::new(&env, &contract_id);
+
+    assert_eq!(client.calculate_bonus(&101), 9);
+    assert!(client.try_calculate_bonus(&0).is_err());
+
+    let user = Address::generate(&env);
+    assert!(client.try_calculate_partial_repayment(&user).is_err());
+}
+
+#[test]
 #[should_panic]
 fn test_set_vault_authorizes_before_collision_validation() {
     let (env, contract_id, admin, _vault, _pool, _oracle) = seed_contract_without_mocked_auth();

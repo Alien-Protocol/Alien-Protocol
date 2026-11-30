@@ -171,19 +171,23 @@ rules, and Stellar Lab examples are maintained in [oracle source fallback](docs/
 
 ### Test coverage
 
-The workspace currently contains native tests for each contract:
+Coverage was measured with `cargo llvm-cov --workspace --all-features
+--summary-only`. The native workspace suite passed all 424 tests and covered
+94.89% of executable lines overall (3,117 of 3,285 lines):
 
-| Contract | Tests | Primary coverage |
-| --- | ---: | --- |
-| `oracle-adapter` | 88 | Provider fallback, freshness, decimals, authorization, malformed responses, RedStone pull/push paths |
-| `collateral-vault` | 170 | Deposits, withdrawals, collateral configuration, valuation, seizure, pause and authorization |
-| `lending-pool` | 72 | Supply, borrowing, repayment, debt accrual, limits and authorization |
-| `liquidation-engine` | 60 | Health checks, liquidation eligibility, partial liquidation and settlement |
-| `deployment-factory` | 1 | Deployment and initialization flow |
-| `shared` | 27 | Shared math, types, errors and protocol helpers |
+| Crate | Tests passed | Lines covered | Lines missed | Line coverage |
+|:------|-------------:|-------------:|------------:|--------------:|
+| `oracle-adapter` | 89 | 733 / 763 | 30 | 96.07% |
+| `collateral-vault` | 174 | 1,042 / 1,107 | 65 | 94.13% |
+| `lending-pool` | 72 | 705 / 738 | 33 | 95.53% |
+| `liquidation-engine` | 61 | 427 / 459 | 32 | 93.03% |
+| `deployment-factory` | 1 | 40 / 40 | 0 | 100.00% |
+| `shared` | 27 | 170 / 178 | 8 | 95.51% |
+| **Workspace total** | **424** | **3,117 / 3,285** | **168** | **94.89%** |
 
-Run `cargo test --workspace --all-features` to execute the complete suite. The
-counts above are test-case counts, not a percentage code-coverage report.
+Install [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov) and the
+Rust `llvm-tools-preview` component, then run the command above to regenerate
+the coverage report.
 
 ## 📁 Repository structure
 
