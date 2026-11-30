@@ -64,12 +64,13 @@ The protocol separates collateral custody, liquidity, pricing, and liquidation i
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"background": "#0B1020", "fontFamily": "Inter, ui-sans-serif, system-ui", "lineColor": "#A78BFA", "textColor": "#F8FAFC"}}}%%
 flowchart LR
-    User([Users]) -->|deposit / withdraw| Vault[Collateral Vault]
-    User -->|borrow / repay| Pool[Lending Pool]
-    Oracle[Oracle Adapter] -->|asset prices| Vault
-    Oracle -->|health data| Engine[Liquidation Engine]
-    Pool <-->|debt and liquidity| Vault
-    Engine -->|seize unhealthy collateral| Vault
+    User([Users]) e1@-->|deposit / withdraw| Vault[Collateral Vault]
+    User e2@-->|borrow / repay| Pool[Lending Pool]
+    Oracle[Oracle Adapter] e3@-->|asset prices| Vault
+    Oracle e4@-->|health data| Engine[Liquidation Engine]
+    Pool e5@-->|liquidity| Vault
+    Vault e6@-->|debt| Pool
+    Engine e7@-->|seize unhealthy collateral| Vault
 
     classDef user fill:#0891B2,stroke:#67E8F9,stroke-width:2px,color:#FFFFFF
     classDef vault fill:#7C3AED,stroke:#C4B5FD,stroke-width:2px,color:#FFFFFF
@@ -83,6 +84,9 @@ flowchart LR
     class Oracle oracle
     class Engine engine
     linkStyle default stroke:#A78BFA,stroke-width:2px
+
+    classDef flow stroke-dasharray: 8\,5,stroke-dashoffset: 600,animation: dash 30s linear infinite
+    class e1,e2,e3,e4,e5,e6,e7 flow
 ```
 
 The diagram represents the target protocol flow. Individual modules are being completed incrementally; the lending pool (supply, borrow, repay, and debt accrual) and liquidation engine (health checks and liquidation execution) now have working implementations and are in active development.
