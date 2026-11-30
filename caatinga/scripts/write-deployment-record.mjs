@@ -5,7 +5,7 @@ if (!/^G[A-Z2-7]{55}$/.test(admin ?? "")) {
   throw new Error("Expected a Stellar public address");
 }
 
-const artifacts = JSON.parse(readFileSync("caatinga.artifacts.json", "utf8"));
+const artifacts = JSON.parse(readFileSync(new URL("../caatinga.artifacts.json", import.meta.url), "utf8"));
 const names = [
   "deployment-factory",
   "oracle-adapter",
@@ -30,7 +30,7 @@ const markdown = `# Testnet deployment
 
 - Network: Stellar testnet (\`Test SDF Network ; September 2015\`)
 - Administrator: \`${admin}\`
-- Deployment source: [Caatinga artifacts](../caatinga.artifacts.json)
+- Deployment source: [Caatinga artifacts](caatinga.artifacts.json)
 
 | Contract | Address | WASM SHA-256 | Deployed at (UTC) |
 | --- | --- | --- | --- |
@@ -39,10 +39,10 @@ ${rows.join("\n")}
 These addresses identify deployed contract instances. Constructor admin binding is
 complete, but the protocol contracts still require their \`initialize\` calls and
 asset, oracle, and risk configuration before accepting deposits or loans. See
-the [Caatinga workflow](caatinga.md) for initialization order.
+the [Caatinga workflow](README.md) for initialization order.
 
 The private key is never stored in this repository. The deployment script
 checks the supplied Stellar CLI identity against the administrator address.
 `;
 
-writeFileSync("docs/deployment.md", markdown);
+writeFileSync(new URL("../deployment.md", import.meta.url), markdown);

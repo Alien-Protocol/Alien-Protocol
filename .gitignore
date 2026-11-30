@@ -7,5 +7,3 @@ target
 *.snap
 *.snapshot
 .cursor/
-node_modules/
-generated/

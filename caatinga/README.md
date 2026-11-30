@@ -1,12 +1,30 @@
 # Caatinga deployment workflow
 
-The root `caatinga.config.ts` registers the five deployable Soroban contracts,
+The `caatinga.config.ts` in this folder registers the five deployable Soroban contracts,
 declares their deployment dependencies, and uses the Rust workspace as one build
 root. Its `postDeploy` hooks initialize and wire the four protocol contracts
 after all contract IDs are available. Caatinga records testnet contract IDs and
-WASM hashes in the tracked `caatinga.artifacts.json`.
+WASM hashes in the tracked `caatinga.artifacts.json`. The Caatinga configuration,
+artifacts, deployment scripts, and deployment records are kept together here.
 
 The current testnet addresses and WASM hashes are in the [deployment record](deployment.md).
+
+## Frontend preview
+
+The React/Vite frontend in `frontend/` was scaffolded with Caatinga's
+`react-vite-counter` template. The app reads the deployment artifacts and uses
+Caatinga's generated contract bindings and wallet client.
+
+Install its frontend dependencies and start Vite:
+
+```bash
+cd caatinga/frontend
+npm install
+npm run dev
+```
+
+After deployment, run `npm run contracts:generate` from `caatinga/` to create
+the TypeScript bindings consumed by the frontend.
 
 ## Prepare
 
@@ -16,10 +34,10 @@ The repository pins a Rust version supported by Caatinga; install its
 `wasm32v1-none` target before building.
 
 ```bash
-npm ci
+npm ci --prefix caatinga
 stellar keys generate alice --fund --network testnet
-npm run contracts:doctor -- --source alice
-npm run contracts:build
+npm run --prefix caatinga contracts:doctor -- --source alice
+npm run --prefix caatinga contracts:build
 ```
 
 Replace `alice` with the local Stellar CLI identity that will administer the
@@ -36,10 +54,10 @@ WASMs, performs read checks, generates bindings, and refreshes the deployment
 record:
 
 ```bash
-scripts/deploy-testnet.sh alien-testnet-deployer GCJGOM2HPJGHEAGVFGIFN7SVTGWOZIH27E7JL7Q4D4VVIC4NZ7UK2VRK
+caatinga/scripts/deploy-testnet.sh alien-testnet-deployer GCJGOM2HPJGHEAGVFGIFN7SVTGWOZIH27E7JL7Q4D4VVIC4NZ7UK2VRK
 ```
 
-Commit the updated `caatinga.artifacts.json`. The deploy command creates all
+Commit the updated `caatinga/caatinga.artifacts.json`. The deploy command creates all
 five contract instances and then runs the configured post-deploy hooks. The
 factory is available for the separate atomic deployment path described in
 [contract operations](contracts.md); the Caatinga path deploys protocol
@@ -49,15 +67,15 @@ wiring hooks initialize the dependencies.
 Obtain the four protocol IDs from `caatinga.artifacts.json`:
 
 ```bash
-ORACLE=$(jq -r '.networks.testnet.contracts["oracle-adapter"].contractId' caatinga.artifacts.json)
-POOL=$(jq -r '.networks.testnet.contracts["lending-pool"].contractId' caatinga.artifacts.json)
-VAULT=$(jq -r '.networks.testnet.contracts["collateral-vault"].contractId' caatinga.artifacts.json)
-ENGINE=$(jq -r '.networks.testnet.contracts["liquidation-engine"].contractId' caatinga.artifacts.json)
+ORACLE=$(jq -r '.networks.testnet.contracts["oracle-adapter"].contractId' caatinga/caatinga.artifacts.json)
+POOL=$(jq -r '.networks.testnet.contracts["lending-pool"].contractId' caatinga/caatinga.artifacts.json)
+VAULT=$(jq -r '.networks.testnet.contracts["collateral-vault"].contractId' caatinga/caatinga.artifacts.json)
+ENGINE=$(jq -r '.networks.testnet.contracts["liquidation-engine"].contractId' caatinga/caatinga.artifacts.json)
 ADMIN=$(stellar keys address alice)
 ```
 
 The configured wiring uses the testnet provider addresses and a seven-decimal
-quote-asset example. Review the `borrow_asset` value in `caatinga.config.ts` and
+quote-asset example. Review the `borrow_asset` value in `caatinga/caatinga.config.ts` and
 replace it with the verified quote-token contract for the target network before
 submitting a deployment. Choose an oracle freshness window and interest rate for
 the target deployment.
@@ -76,8 +94,8 @@ one-time; do not rerun `ctg wire` against already initialized instances unless
 the hooks have been adjusted for the intended migration.
 
 ```bash
-npm run contracts:smoke -- --source alice
-npm run contracts:generate
+npm run --prefix caatinga contracts:smoke -- --source alice
+npm run --prefix caatinga contracts:generate
 ```
 
 Caatinga's smoke checks are read-only reachability checks; they do not prove

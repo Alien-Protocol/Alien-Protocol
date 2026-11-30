@@ -2,7 +2,7 @@
 
 - Network: Stellar testnet (`Test SDF Network ; September 2015`)
 - Administrator: `GCJGOM2HPJGHEAGVFGIFN7SVTGWOZIH27E7JL7Q4D4VVIC4NZ7UK2VRK`
-- Deployment source: [Caatinga artifacts](../caatinga.artifacts.json)
+- Deployment source: [Caatinga artifacts](caatinga.artifacts.json)
 
 | Contract | Address | WASM SHA-256 | Deployed at (UTC) |
 | --- | --- | --- | --- |

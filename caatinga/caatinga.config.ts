@@ -1,35 +1,35 @@
 import { defineConfig } from "@caatinga/core";
 
-const wasmRoot = "./target/wasm32v1-none/release";
+const wasmRoot = "../target/wasm32v1-none/release";
 
 export default defineConfig({
   project: "alien-protocol",
   defaultNetwork: "testnet",
-  buildRoot: ".",
+  buildRoot: "..",
   contracts: {
     "deployment-factory": {
-      path: "./contracts/deployment-factory",
+      path: "../contracts/deployment-factory",
       wasm: `${wasmRoot}/deployment_factory.wasm`,
     },
     "oracle-adapter": {
-      path: "./contracts/oracle-adapter",
+      path: "../contracts/oracle-adapter",
       wasm: `${wasmRoot}/oracle_adapter.wasm`,
       deployArgs: { admin: "${source.address}" },
     },
     "lending-pool": {
-      path: "./contracts/lending-pool",
+      path: "../contracts/lending-pool",
       wasm: `${wasmRoot}/lending_pool.wasm`,
       deployArgs: { admin: "${source.address}" },
       dependsOn: ["oracle-adapter", "collateral-vault"],
     },
     "collateral-vault": {
-      path: "./contracts/collateral-vault",
+      path: "../contracts/collateral-vault",
       wasm: `${wasmRoot}/collateral_vault.wasm`,
       deployArgs: { admin: "${source.address}" },
       dependsOn: ["oracle-adapter"],
     },
     "liquidation-engine": {
-      path: "./contracts/liquidation-engine",
+      path: "../contracts/liquidation-engine",
       wasm: `${wasmRoot}/liquidation_engine.wasm`,
       deployArgs: { admin: "${source.address}" },
       dependsOn: ["oracle-adapter", "collateral-vault", "lending-pool"],
@@ -42,7 +42,14 @@ export default defineConfig({
     },
   },
   frontend: {
-    bindingsOutput: "./generated/contracts",
+    framework: "vite-react",
+    envFile: "./frontend/.env.local",
+    env: {
+      network: "VITE_CAATINGA_NETWORK",
+      rpcUrl: "VITE_CAATINGA_RPC_URL",
+      networkPassphrase: "VITE_CAATINGA_NETWORK_PASSPHRASE",
+    },
+    bindingsOutput: "./frontend/src/contracts/generated",
   },
   // `ctg deploy` runs these once after all contract IDs are available. The
   // same hooks can be replayed with `ctg wire` on a fresh deployment.
