@@ -49,7 +49,7 @@ export default defineConfig({
       rpcUrl: "VITE_CAATINGA_RPC_URL",
       networkPassphrase: "VITE_CAATINGA_NETWORK_PASSPHRASE",
     },
-    bindingsOutput: "./frontend/src/contracts/generated",
+    bindingsOutput: "./generated",
   },
   // `ctg deploy` runs these once after all contract IDs are available. The
   // same hooks can be replayed with `ctg wire` on a fresh deployment.
