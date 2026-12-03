@@ -36,10 +36,11 @@ const markdown = `# Testnet deployment
 | --- | --- | --- | --- |
 ${rows.join("\n")}
 
-These addresses identify deployed contract instances. Constructor admin binding is
-complete, but the protocol contracts still require their \`initialize\` calls and
-asset, oracle, and risk configuration before accepting deposits or loans. See
-the [Caatinga workflow](README.md) for initialization order.
+These addresses identify the instances recorded by Caatinga. On a fresh full
+deployment, the configured post-deploy hooks initialize and wire the protocol
+contracts. Price feeds and collateral risk settings require separate configuration.
+Check the current on-chain configuration before using a deployment. See the
+[Caatinga workflow](README.md) for the initialization order and verification steps.
 
 The private key is never stored in this repository. The deployment script
 checks the supplied Stellar CLI identity against the administrator address.
