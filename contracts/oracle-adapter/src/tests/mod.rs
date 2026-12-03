@@ -69,7 +69,6 @@ pub mod test_admin;
 pub mod test_asset_feed;
 mod test_feeders;
 mod test_get_price_or_fail;
-mod test_pause;
 pub mod test_price;
 pub mod test_redstone;
 mod test_sources;

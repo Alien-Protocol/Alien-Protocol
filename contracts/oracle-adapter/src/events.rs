@@ -23,18 +23,6 @@ pub struct AdminChanged {
 }
 #[contractevent]
 #[derive(Clone, Debug, PartialEq)]
-pub struct Paused {
-    pub by: Address,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, PartialEq)]
-pub struct Unpaused {
-    pub by: Address,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, PartialEq)]
 pub struct FeederAdded {
     pub feeder: Address,
 }

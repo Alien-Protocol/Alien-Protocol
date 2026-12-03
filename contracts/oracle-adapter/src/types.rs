@@ -54,7 +54,6 @@ pub enum DataKey {
     Price(Address),
     Admin,
     StalenessThreshold,
-    Paused,
     AuthorizedFeeder(Address),
     AssetFeed(Address),
     FeedAssets(Symbol),

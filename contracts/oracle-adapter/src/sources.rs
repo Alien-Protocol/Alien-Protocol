@@ -141,15 +141,27 @@ fn read(env: &Env, source: PriceSource) -> Option<(PriceData, u32)> {
     ))
 }
 
+fn observation(env: &Env, source: PriceSource, target_decimals: u32) -> Option<PriceData> {
+    let (mut data, decimals) = read(env, source)?;
+    if data.timestamp == 0 || data.timestamp > env.ledger().timestamp() {
+        return None;
+    }
+    data.price = normalize(data.price, decimals, target_decimals)?;
+    Some(data)
+}
+
+pub fn latest_observation(env: &Env, config: &SourceConfig) -> Option<PriceData> {
+    config
+        .sources
+        .iter()
+        .filter_map(|source| observation(env, source, config.target_decimals))
+        .max_by_key(|data| data.timestamp)
+}
+
 pub fn resolve(env: &Env, config: &SourceConfig) -> Option<PriceData> {
     let threshold = storage::get_staleness_threshold(env)?;
     config.sources.iter().find_map(|source| {
-        let (mut data, decimals) = read(env, source)?;
-        let age = env.ledger().timestamp().checked_sub(data.timestamp)?;
-        if data.timestamp == 0 || age > threshold {
-            return None;
-        }
-        data.price = normalize(data.price, decimals, config.target_decimals)?;
-        Some(data)
+        let data = observation(env, source, config.target_decimals)?;
+        (env.ledger().timestamp() - data.timestamp <= threshold).then_some(data)
     })
 }

@@ -29,10 +29,6 @@ pub fn write_prices(
         return Err(OracleError::Unauthorized);
     }
 
-    if crate::storage::is_paused(&env) {
-        return Err(OracleError::OraclePaused);
-    }
-
     let (timestamp, validated_prices) =
         processor::process_redstone_payload(&env, feed_ids.clone(), payload)?;
     let write_timestamp = env.ledger().timestamp();

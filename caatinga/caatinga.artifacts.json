@@ -72,11 +72,11 @@
           }
         },
         "oracle-adapter": {
-          "contractId": "CDQZA55CGKPVYT6QBVWOTHAYBTTDET5LIMU2SFX6EC7LW5SK2DJRQ54V",
-          "wasmHash": "282a74a75162c681b5acb9567d38641a2fc84c61693e6a247f2bd907f0c7d95b",
-          "deployedAt": "2026-11-29T04:05:12.160Z",
-          "sourcePath": "./contracts/oracle-adapter",
-          "wasmPath": "./target/wasm32v1-none/release/oracle_adapter.wasm",
+          "contractId": "CBTU75D5CP5QMUNEFNWMELOSK5XEFAG7JQT3OUTUTCBQCDIPJPCCYWMS",
+          "wasmHash": "31a24f4b3903009e5aa4122e6355461484992778bfb5058cd71c6d48f39a6aae",
+          "deployedAt": "2026-12-03T07:10:29.104Z",
+          "sourcePath": "../contracts/oracle-adapter",
+          "wasmPath": "../target/wasm32v1-none/release/oracle_adapter.wasm",
           "dependencies": [],
           "resolvedDeployArgs": {
             "admin": "GCJGOM2HPJGHEAGVFGIFN7SVTGWOZIH27E7JL7Q4D4VVIC4NZ7UK2VRK"
@@ -149,12 +149,12 @@
           ],
           "upgradeStrategy": "redeploy",
           "metadata": {
-            "gitCommit": "853e44442fd7edd1b4d236f57256c884336813f8",
+            "gitCommit": "c2765495e79a878eb9b3d8468149eeaf1f56b9ad",
             "rustcVersion": "rustc 1.94.1 (e408947bf 2026-03-25)",
             "caatingaVersion": "3.14.0",
             "network": "testnet",
-            "timestamp": "2026-11-29T04:05:12.159Z",
-            "checksum": "282a74a75162c681b5acb9567d38641a2fc84c61693e6a247f2bd907f0c7d95b"
+            "timestamp": "2026-12-03T07:10:29.102Z",
+            "checksum": "31a24f4b3903009e5aa4122e6355461484992778bfb5058cd71c6d48f39a6aae"
           }
         },
         "lending-pool": {

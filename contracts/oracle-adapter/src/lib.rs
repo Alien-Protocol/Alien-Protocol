@@ -52,7 +52,6 @@ impl OracleContract {
             .unwrap_or_else(|err| soroban_sdk::panic_with_error!(&env, err));
         storage::set_admin(&env, &admin);
         storage::set_staleness_threshold(&env, staleness_threshold);
-        storage::set_paused(&env, false);
         events::Initialized {
             admin,
             staleness_threshold,
@@ -110,6 +109,12 @@ impl OracleContract {
         } else {
             storage::get_price(&env, &asset)
         }
+    }
+
+    /// Latest valid provider observation in seconds, including stale quotes for display.
+    pub fn get_display_price(env: Env, asset: Address) -> Option<PriceData> {
+        let config = sources::get_sources(&env, &asset)?;
+        sources::latest_observation(&env, &config)
     }
 
     pub fn is_price_fresh(env: Env, asset: Address) -> bool {
@@ -200,10 +205,6 @@ impl OracleContract {
             soroban_sdk::panic_with_error!(&env, OracleError::Unauthorized);
         }
 
-        if storage::is_paused(&env) {
-            soroban_sdk::panic_with_error!(&env, OracleError::OraclePaused);
-        }
-
         if storage::get_asset_feed(&env, &asset).is_some() {
             soroban_sdk::panic_with_error!(&env, OracleError::MappedAsset);
         }
@@ -278,30 +279,6 @@ impl OracleContract {
             new_admin,
         }
         .publish(&env);
-    }
-
-    pub fn pause(env: Env) {
-        let admin = admin_or_panic(&env);
-        admin.require_auth();
-
-        if storage::is_paused(&env) {
-            soroban_sdk::panic_with_error!(&env, OracleError::AlreadyPaused);
-        }
-
-        storage::set_paused(&env, true);
-        events::Paused { by: admin }.publish(&env);
-    }
-
-    pub fn unpause(env: Env) {
-        let admin = admin_or_panic(&env);
-        admin.require_auth();
-
-        if !storage::is_paused(&env) {
-            soroban_sdk::panic_with_error!(&env, OracleError::NotPaused);
-        }
-
-        storage::set_paused(&env, false);
-        events::Unpaused { by: admin }.publish(&env);
     }
 
     pub fn add_authorized_feeder(env: Env, feeder: Address) {

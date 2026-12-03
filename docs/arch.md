@@ -600,7 +600,6 @@ The Oracle Adapter is a trust-sensitive contract and must have explicit publishe
 - Admin can rotate the publisher address without redeploying the contract
 - Every price update stores `updated_at`, `publisher`, and asset identifier
 - Contract rejects updates older than the last accepted timestamp
-- Contract exposes an emergency pause for oracle writes if a feed is compromised
 
 ### Core Functions
 
@@ -609,7 +608,6 @@ fn get_price(asset: Address) -> PriceData
 fn update_price(asset: Address, price: i128)
 fn is_price_fresh(asset: Address) -> bool
 fn set_publisher(publisher: Address)
-fn pause_oracle_updates()
 ```
 
 ---

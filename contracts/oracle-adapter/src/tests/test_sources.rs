@@ -119,6 +119,8 @@ fn default_order_is_redstone_then_reflector_and_all_stale_fails_closed() {
     assert_eq!(oracle.get_price_or_fail(&asset).price, 25_000_000);
     oracle.set_price(&admin, &asset, &99_000_000, &1000);
     env.ledger().set_timestamp(1251);
+    let display = oracle.get_display_price(&asset).unwrap();
+    assert_eq!((display.price, display.timestamp), (25_000_000, 950));
     assert!(oracle.get_price(&asset).is_none());
     assert!(oracle.try_get_price_or_fail(&asset).is_err());
 }
