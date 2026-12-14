@@ -12,14 +12,14 @@ pub enum Sep40Asset {
 
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
-pub enum PriceSource {
-    RedStone(RedStoneFeed),
-    Reflector(Sep40Asset),
+pub struct PriceSource {
+    pub provider: Symbol,
+    pub feed: ProviderFeed,
 }
 
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
-pub enum RedStoneFeed {
+pub enum ProviderFeed {
     Sep40(Sep40Asset),
     MultiFeed(String, u32),
 }
@@ -51,6 +51,7 @@ pub struct RedStonePriceData {
 #[derive(Clone)]
 pub enum DataKey {
     Providers,
+    ProviderOrder,
     Price(Address),
     Admin,
     StalenessThreshold,

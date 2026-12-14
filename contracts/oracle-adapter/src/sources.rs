@@ -1,10 +1,11 @@
 use crate::types::{
-    PriceData, PriceSource, RedStoneFeed, RedStonePriceData, Sep40Asset, SourceConfig,
+    PriceData, PriceSource, ProviderFeed, RedStonePriceData, Sep40Asset, SourceConfig,
 };
 use crate::{oracle, storage, DataKey, OracleError};
 use soroban_sdk::{vec, Address, Env, IntoVal, Map, Symbol, Vec};
 
 const MAX_DECIMALS: u32 = 18;
+const MAX_PROVIDERS: u32 = 4;
 
 pub fn get_providers(env: &Env) -> Map<Symbol, Address> {
     env.storage()
@@ -14,25 +15,46 @@ pub fn get_providers(env: &Env) -> Map<Symbol, Address> {
 }
 
 pub fn store_providers(env: &Env, providers: &Map<Symbol, Address>) -> Result<(), OracleError> {
-    let redstone = Symbol::new(env, "redstone");
-    let reflector = Symbol::new(env, "reflector");
-    if providers.iter().any(|(name, address)| {
-        (name != redstone && name != reflector) || address == env.current_contract_address()
-    }) {
+    if providers.len() > MAX_PROVIDERS
+        || providers
+            .iter()
+            .any(|(_, address)| address == env.current_contract_address())
+    {
         return Err(OracleError::InvalidSourceConfig);
     }
+    let mut order = Vec::new(env);
+    for name in provider_order(env).iter() {
+        if providers.contains_key(name.clone()) {
+            order.push_back(name);
+        }
+    }
+    for (name, _) in providers.iter() {
+        if !order.contains(&name) {
+            order.push_back(name);
+        }
+    }
     env.storage().instance().set(&DataKey::Providers, providers);
+    env.storage()
+        .instance()
+        .set(&DataKey::ProviderOrder, &order);
     Ok(())
 }
 
-fn provider_name(env: &Env, source: &PriceSource) -> Symbol {
-    Symbol::new(
-        env,
-        match source {
-            PriceSource::RedStone(_) => "redstone",
-            PriceSource::Reflector(_) => "reflector",
-        },
-    )
+pub fn provider_order(env: &Env) -> Vec<Symbol> {
+    env.storage()
+        .instance()
+        .get(&DataKey::ProviderOrder)
+        .unwrap_or(Vec::new(env))
+}
+
+fn ordered_sources(env: &Env, config: &SourceConfig) -> Vec<PriceSource> {
+    let mut result = Vec::new(env);
+    for name in provider_order(env).iter() {
+        if let Some(source) = config.sources.iter().find(|source| source.provider == name) {
+            result.push_back(source);
+        }
+    }
+    result
 }
 
 pub fn set_sources(
@@ -46,17 +68,17 @@ pub fn set_sources(
         return Err(OracleError::Unauthorized);
     }
     caller.require_auth();
-    if sources.is_empty() || sources.len() > 2 || target_decimals > MAX_DECIMALS {
+    if sources.is_empty() || sources.len() > MAX_PROVIDERS || target_decimals > MAX_DECIMALS {
         return Err(OracleError::InvalidSourceConfig);
     }
     let providers = get_providers(env);
     let mut seen = Vec::new(env);
     for source in sources.iter() {
-        let name = provider_name(env, &source);
+        let name = source.provider.clone();
         if !providers.contains_key(name.clone()) || seen.contains(&name) {
             return Err(OracleError::InvalidSourceConfig);
         }
-        if let PriceSource::RedStone(RedStoneFeed::MultiFeed(_, decimals)) = source {
+        if let ProviderFeed::MultiFeed(_, decimals) = source.feed {
             if decimals > MAX_DECIMALS {
                 return Err(OracleError::InvalidSourceConfig);
             }
@@ -98,9 +120,9 @@ fn seconds(env: &Env, milliseconds: u64) -> Option<u64> {
 }
 
 fn read(env: &Env, source: PriceSource) -> Option<(PriceData, u32)> {
-    let contract = get_providers(env).get(provider_name(env, &source))?;
-    let feed = match source {
-        PriceSource::RedStone(RedStoneFeed::MultiFeed(feed, decimals)) => {
+    let contract = get_providers(env).get(source.provider)?;
+    let feed = match source.feed {
+        ProviderFeed::MultiFeed(feed, decimals) => {
             let feeds = vec![env, feed];
             let result = env
                 .try_invoke_contract::<Vec<RedStonePriceData>, soroban_sdk::Error>(
@@ -123,7 +145,7 @@ fn read(env: &Env, source: PriceSource) -> Option<(PriceData, u32)> {
                 decimals,
             ));
         }
-        PriceSource::RedStone(RedStoneFeed::Sep40(feed)) | PriceSource::Reflector(feed) => feed,
+        ProviderFeed::Sep40(feed) => feed,
     };
     let provider = crate::sep40::PriceFeedClient::new(env, &contract);
     if provider.try_base().ok()?.ok()? != Sep40Asset::Other(Symbol::new(env, "USD")) {
@@ -151,8 +173,7 @@ fn observation(env: &Env, source: PriceSource, target_decimals: u32) -> Option<P
 }
 
 pub fn latest_observation(env: &Env, config: &SourceConfig) -> Option<PriceData> {
-    config
-        .sources
+    ordered_sources(env, config)
         .iter()
         .filter_map(|source| observation(env, source, config.target_decimals))
         .max_by_key(|data| data.timestamp)
@@ -160,7 +181,7 @@ pub fn latest_observation(env: &Env, config: &SourceConfig) -> Option<PriceData>
 
 pub fn resolve(env: &Env, config: &SourceConfig) -> Option<PriceData> {
     let threshold = storage::get_staleness_threshold(env)?;
-    config.sources.iter().find_map(|source| {
+    ordered_sources(env, config).iter().find_map(|source| {
         let data = observation(env, source, config.target_decimals)?;
         (env.ledger().timestamp() - data.timestamp <= threshold).then_some(data)
     })

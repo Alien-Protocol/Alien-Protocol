@@ -6,7 +6,7 @@ use soroban_sdk::{token, Address, Bytes, BytesN, Env, IntoVal};
 
 // Requires the wasm32v1-none artifact to exist before `cargo test` compiles this
 // crate (include_bytes! reads it at compile time), so run:
-//   cargo build -p collateral-vault --target wasm32v1-none --release
+//   cargo build --manifest-path contracts/Cargo.toml -p collateral-vault --target wasm32v1-none --release
 // first. CI already does this in the "Build collateral-vault WASM for upgrade
 // tests" step of .github/workflows/contract.yml.
 //

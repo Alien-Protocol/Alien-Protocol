@@ -2,7 +2,7 @@
 
 extern crate alloc;
 
-use soroban_sdk::{contract, contractimpl, Address, Bytes, Env, Map, Symbol, Vec};
+use soroban_sdk::{contract, contractimpl, Address, Bytes, BytesN, Env, Map, Symbol, Vec};
 
 mod errors;
 pub use errors::OracleError;
@@ -14,7 +14,7 @@ pub mod oracle;
 pub(crate) mod storage;
 mod types;
 
-pub use types::{DataKey, PriceData, PriceSource, RedStoneFeed, Sep40Asset, SourceConfig};
+pub use types::{DataKey, PriceData, PriceSource, ProviderFeed, Sep40Asset, SourceConfig};
 
 #[contract]
 pub struct OracleContract;
@@ -67,8 +67,36 @@ impl OracleContract {
     pub fn set_provider(env: Env, name: Symbol, address: Address) -> Result<(), OracleError> {
         admin_or_panic(&env).require_auth();
         let mut providers = sources::get_providers(&env);
-        providers.set(name, address);
-        sources::store_providers(&env, &providers)
+        providers.set(name.clone(), address.clone());
+        sources::store_providers(&env, &providers)?;
+        events::ProviderUpdated { name, address }.publish(&env);
+        Ok(())
+    }
+
+    /// Active providers in insertion order. Replacing an address preserves priority.
+    pub fn get_provider_order(env: Env) -> Vec<Symbol> {
+        sources::provider_order(&env)
+    }
+
+    pub fn remove_provider(env: Env, name: Symbol) -> Result<(), OracleError> {
+        admin_or_panic(&env).require_auth();
+        let mut providers = sources::get_providers(&env);
+        if !providers.contains_key(name.clone()) {
+            return Err(OracleError::ProviderNotFound);
+        }
+        providers.remove(name.clone());
+        sources::store_providers(&env, &providers)?;
+        events::ProviderRemoved { name }.publish(&env);
+        Ok(())
+    }
+
+    /// Replace this instance's executable with an already uploaded WASM.
+    /// Future implementations must preserve storage compatibility or migrate it.
+    pub fn upgrade(env: Env, wasm_hash: BytesN<32>) {
+        admin_or_panic(&env).require_auth();
+        env.deployer()
+            .update_current_contract_wasm(wasm_hash.clone());
+        events::Upgraded { wasm_hash }.publish(&env);
     }
 
     pub fn set_asset_feed(
@@ -161,7 +189,7 @@ impl OracleContract {
         price
     }
 
-    /// Configure an ordered per-asset fallback list. `target_decimals` must
+    /// Configure per-asset feeds, read in provider insertion order. `target_decimals` must
     /// equal the vault's `oracle_price_decimals` for this asset.
     pub fn set_price_sources(
         env: Env,
@@ -171,23 +199,6 @@ impl OracleContract {
         sources: Vec<PriceSource>,
     ) -> Result<(), OracleError> {
         sources::set_sources(&env, &caller, &asset, target_decimals, &sources)
-    }
-
-    /// Default RWA order: RedStone first, then Reflector.
-    pub fn set_rwa_feed(
-        env: Env,
-        asset: Address,
-        target_decimals: u32,
-        redstone: RedStoneFeed,
-        reflector: Sep40Asset,
-    ) -> Result<(), OracleError> {
-        let admin = admin_or_panic(&env);
-        let sources = soroban_sdk::vec![
-            &env,
-            PriceSource::RedStone(redstone),
-            PriceSource::Reflector(reflector)
-        ];
-        sources::set_sources(&env, &admin, &asset, target_decimals, &sources)
     }
 
     pub fn get_price_sources(env: Env, asset: Address) -> Option<SourceConfig> {

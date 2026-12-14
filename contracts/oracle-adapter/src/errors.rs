@@ -22,4 +22,5 @@ pub enum OracleError {
     InvalidSigner = 19,
     MappedAsset = 20,
     InvalidSourceConfig = 21,
+    ProviderNotFound = 22,
 }
