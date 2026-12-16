@@ -1,28 +1,24 @@
 #![no_std]
 
-// RedStone's processor APIs are expressed in terms of `alloc` collections (`alloc::vec::Vec`,
-// `alloc::vec!`) and this crate is `no_std`, so the `alloc` crate must be linked explicitly.
-// It is the only allocator entry point in the crate; Soroban collection types (`soroban_sdk::Vec`)
-// are used everywhere else, which keeps the WASM footprint minimal.
 extern crate alloc;
 
-use soroban_sdk::{contract, contractimpl, Address, Bytes, Env, Symbol, Vec};
+use soroban_sdk::{contract, contractimpl, Address, Bytes, BytesN, Env, Map, Symbol, Vec};
 
 mod errors;
 pub use errors::OracleError;
+pub mod sep40;
+mod sources;
 
 pub(crate) mod events;
 pub mod oracle;
 pub(crate) mod storage;
 mod types;
 
-pub use types::{DataKey, PriceData};
+pub use types::{DataKey, PriceData, PriceSource, ProviderFeed, Sep40Asset, SourceConfig};
 
 #[contract]
 pub struct OracleContract;
 
-/// Load the admin address or panic with `NotInitialized` if the contract has not been initialized.
-/// This is the single source of truth for the admin-load block across all panicking entry points.
 fn admin_or_panic(env: &Env) -> Address {
     match storage::get_admin(env) {
         Some(addr) => addr,
@@ -32,19 +28,75 @@ fn admin_or_panic(env: &Env) -> Address {
 
 #[contractimpl]
 impl OracleContract {
-    pub fn initialize(env: Env, admin: Address, staleness_threshold: u64) {
+    pub fn __constructor(env: Env, admin: Address) {
+        shared::bind_initializer(&env, &admin);
+    }
+
+    pub fn initialize(
+        env: Env,
+        admin: Address,
+        staleness_threshold: u64,
+        providers: Map<Symbol, Address>,
+    ) {
         if storage::is_initialized(&env) {
             soroban_sdk::panic_with_error!(&env, OracleError::AlreadyInitialized);
         }
         admin.require_auth();
+        if !shared::take_initializer(&env, &admin) {
+            soroban_sdk::panic_with_error!(&env, OracleError::Unauthorized);
+        }
+        if staleness_threshold == 0 {
+            soroban_sdk::panic_with_error!(&env, OracleError::InvalidThreshold);
+        }
+        sources::store_providers(&env, &providers)
+            .unwrap_or_else(|err| soroban_sdk::panic_with_error!(&env, err));
         storage::set_admin(&env, &admin);
         storage::set_staleness_threshold(&env, staleness_threshold);
-        storage::set_paused(&env, false);
         events::Initialized {
             admin,
             staleness_threshold,
         }
         .publish(&env);
+    }
+
+    pub fn get_providers(env: Env) -> Map<Symbol, Address> {
+        sources::get_providers(&env)
+    }
+
+    /// Add or replace a named provider; named asset sources follow the update.
+    pub fn set_provider(env: Env, name: Symbol, address: Address) -> Result<(), OracleError> {
+        admin_or_panic(&env).require_auth();
+        let mut providers = sources::get_providers(&env);
+        providers.set(name.clone(), address.clone());
+        sources::store_providers(&env, &providers)?;
+        events::ProviderUpdated { name, address }.publish(&env);
+        Ok(())
+    }
+
+    /// Active providers in insertion order. Replacing an address preserves priority.
+    pub fn get_provider_order(env: Env) -> Vec<Symbol> {
+        sources::provider_order(&env)
+    }
+
+    pub fn remove_provider(env: Env, name: Symbol) -> Result<(), OracleError> {
+        admin_or_panic(&env).require_auth();
+        let mut providers = sources::get_providers(&env);
+        if !providers.contains_key(name.clone()) {
+            return Err(OracleError::ProviderNotFound);
+        }
+        providers.remove(name.clone());
+        sources::store_providers(&env, &providers)?;
+        events::ProviderRemoved { name }.publish(&env);
+        Ok(())
+    }
+
+    /// Replace this instance's executable with an already uploaded WASM.
+    /// Future implementations must preserve storage compatibility or migrate it.
+    pub fn upgrade(env: Env, wasm_hash: BytesN<32>) {
+        admin_or_panic(&env).require_auth();
+        env.deployer()
+            .update_current_contract_wasm(wasm_hash.clone());
+        events::Upgraded { wasm_hash }.publish(&env);
     }
 
     pub fn set_asset_feed(
@@ -62,6 +114,7 @@ impl OracleContract {
         }
         caller.require_auth();
 
+        oracle::processor::feed_id_from_symbol(&env, &feed_id)?;
         storage::set_asset_feed(&env, &asset, &feed_id);
 
         if let Some(feed_price) = oracle::storage::get_feed_price(&env, &feed_id) {
@@ -76,6 +129,9 @@ impl OracleContract {
     }
 
     pub fn get_price(env: Env, asset: Address) -> Option<PriceData> {
+        if let Some(config) = sources::get_sources(&env, &asset) {
+            return sources::resolve(&env, &config);
+        }
         if let Some(feed_id) = storage::get_asset_feed(&env, &asset) {
             oracle::storage::get_feed_price(&env, &feed_id)
         } else {
@@ -83,7 +139,17 @@ impl OracleContract {
         }
     }
 
+    /// Latest valid provider observation in seconds, including stale quotes for display.
+    pub fn get_display_price(env: Env, asset: Address) -> Option<PriceData> {
+        let config = sources::get_sources(&env, &asset)?;
+        sources::latest_observation(&env, &config)
+    }
+
     pub fn is_price_fresh(env: Env, asset: Address) -> bool {
+        if sources::get_sources(&env, &asset).is_some() {
+            return Self::get_price(env, asset).is_some();
+        }
+        let mapped = storage::get_asset_feed(&env, &asset).is_some();
         let price_data = match Self::get_price(env.clone(), asset) {
             Some(data) => data,
             None => return false,
@@ -93,32 +159,50 @@ impl OracleContract {
             None => return false,
         };
         let ledger_time = env.ledger().timestamp();
-        let (ledger_sec, price_sec) = if price_data.timestamp > 10_000_000_000 {
-            let p_sec = price_data.timestamp / 1000;
-            let l_sec = if ledger_time > 10_000_000_000 {
-                ledger_time / 1000
-            } else {
-                ledger_time
+        // RedStone signs milliseconds, while manual publishers submit seconds.
+        let reference_time = if mapped {
+            let Some(now_ms) = ledger_time.checked_mul(1000) else {
+                return false;
             };
-            (l_sec, p_sec)
+            if price_data.timestamp > now_ms {
+                return false;
+            }
+            price_data.timestamp / 1000
         } else {
-            (ledger_time, price_data.timestamp)
+            price_data.timestamp
         };
-        match ledger_sec.checked_sub(price_sec) {
+        match ledger_time.checked_sub(reference_time) {
             Some(delta) => delta <= threshold,
             None => false,
         }
     }
 
     pub fn get_price_or_fail(env: Env, asset: Address) -> PriceData {
+        let configured_sources = sources::get_sources(&env, &asset).is_some();
         let price = match Self::get_price(env.clone(), asset.clone()) {
             Some(price) => price,
             None => soroban_sdk::panic_with_error!(&env, OracleError::PriceNotFound),
         };
-        if !Self::is_price_fresh(env.clone(), asset) {
+        if !configured_sources && !Self::is_price_fresh(env.clone(), asset) {
             soroban_sdk::panic_with_error!(&env, OracleError::StalePrice);
         }
         price
+    }
+
+    /// Configure per-asset feeds, read in provider insertion order. `target_decimals` must
+    /// equal the vault's `oracle_price_decimals` for this asset.
+    pub fn set_price_sources(
+        env: Env,
+        caller: Address,
+        asset: Address,
+        target_decimals: u32,
+        sources: Vec<PriceSource>,
+    ) -> Result<(), OracleError> {
+        sources::set_sources(&env, &caller, &asset, target_decimals, &sources)
+    }
+
+    pub fn get_price_sources(env: Env, asset: Address) -> Option<SourceConfig> {
+        sources::get_sources(&env, &asset)
     }
 
     pub fn set_price(env: Env, caller: Address, asset: Address, price: i128, timestamp: u64) {
@@ -132,10 +216,9 @@ impl OracleContract {
             soroban_sdk::panic_with_error!(&env, OracleError::Unauthorized);
         }
 
-        if storage::is_paused(&env) {
-            soroban_sdk::panic_with_error!(&env, OracleError::OraclePaused);
+        if storage::get_asset_feed(&env, &asset).is_some() {
+            soroban_sdk::panic_with_error!(&env, OracleError::MappedAsset);
         }
-
         if price <= 0 {
             soroban_sdk::panic_with_error!(&env, OracleError::InvalidPrice);
         }
@@ -143,16 +226,12 @@ impl OracleContract {
             soroban_sdk::panic_with_error!(&env, OracleError::InvalidTimestamp);
         }
 
-        // Reject timestamps that are not strictly newer than the last stored price.
-        // This prevents feeders from overwriting a fresh price with stale data.
         if let Some(existing) = storage::get_price(&env, &asset) {
             if timestamp <= existing.timestamp {
                 soroban_sdk::panic_with_error!(&env, OracleError::InvalidTimestamp);
             }
         }
 
-        // Reject timestamps that lie in the future relative to the current ledger.
-        // A price whose timestamp exceeds ledger time is fabricated data.
         if timestamp > env.ledger().timestamp() {
             soroban_sdk::panic_with_error!(&env, OracleError::InvalidTimestamp);
         }
@@ -211,30 +290,6 @@ impl OracleContract {
             new_admin,
         }
         .publish(&env);
-    }
-
-    pub fn pause(env: Env) {
-        let admin = admin_or_panic(&env);
-        admin.require_auth();
-
-        if storage::is_paused(&env) {
-            soroban_sdk::panic_with_error!(&env, OracleError::AlreadyPaused);
-        }
-
-        storage::set_paused(&env, true);
-        events::Paused { by: admin }.publish(&env);
-    }
-
-    pub fn unpause(env: Env) {
-        let admin = admin_or_panic(&env);
-        admin.require_auth();
-
-        if !storage::is_paused(&env) {
-            soroban_sdk::panic_with_error!(&env, OracleError::NotPaused);
-        }
-
-        storage::set_paused(&env, false);
-        events::Unpaused { by: admin }.publish(&env);
     }
 
     pub fn add_authorized_feeder(env: Env, feeder: Address) {
@@ -305,6 +360,14 @@ impl OracleContract {
 
         if threshold == 0 || threshold > signers.len() || threshold > (u8::MAX as u32) {
             return Err(OracleError::InvalidThreshold);
+        }
+
+        let mut seen = soroban_sdk::Map::new(&env);
+        for signer in signers.iter() {
+            if signer.len() != 20 || seen.contains_key(signer.clone()) {
+                return Err(OracleError::InvalidSigner);
+            }
+            seen.set(signer, ());
         }
 
         oracle::storage::set_redstone_signers(&env, &signers);

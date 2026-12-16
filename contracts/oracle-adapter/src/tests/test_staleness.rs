@@ -31,12 +31,12 @@ fn test_set_staleness_threshold_zero_fails() {
 #[test]
 fn test_set_staleness_threshold_non_admin_fails() {
     let env = Env::default();
-    let contract_id = env.register(OracleContract, ());
+    let admin = Address::generate(&env);
+    let contract_id = env.register(OracleContract, (&admin,));
     let client = OracleContractClient::new(&env, &contract_id);
 
-    let admin = Address::generate(&env);
     env.mock_all_auths();
-    client.initialize(&admin, &300);
+    client.initialize(&admin, &300, &soroban_sdk::Map::new(&env));
     env.set_auths(&[]);
 
     let result = client.try_set_staleness_threshold(&500_u64);

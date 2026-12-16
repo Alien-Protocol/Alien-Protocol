@@ -68,13 +68,13 @@ fn setup_env() -> (
     env.mock_all_auths();
     env.ledger().set_timestamp(1000);
 
-    let contract_id = env.register(VaultContract, ());
+    let admin = Address::generate(&env);
+    let contract_id = env.register(VaultContract, (&admin,));
     let client = VaultContractClient::new(&env, &contract_id);
 
     let oracle_id = env.register(MockOracle, ());
     let oracle_client = MockOracleClient::new(&env, &oracle_id);
 
-    let admin = Address::generate(&env);
     let user = Address::generate(&env);
     let pool_id = env.register(MockLendingPool, ());
     let pool_client = MockLendingPoolClient::new(&env, &pool_id);
@@ -87,7 +87,7 @@ fn setup_env() -> (
     let token_id = token_contract.address();
     let token_admin_client = token::StellarAssetClient::new(&env, &token_id);
 
-    client.add_supported_asset(&token_id);
+    client.add_supported_asset(&token_id, &shared::AssetConfig::default());
 
     (
         env,
@@ -213,4 +213,97 @@ fn test_ceiling_rounding_does_not_understate_required_collateral() {
 
     // 3 * 11_000 / 10_000 = 3.3 → 4.
     assert_eq!(required_collateral_for_debt(3, 11_000), 4);
+}
+
+#[test]
+fn test_decimal_validation_boundaries() {
+    assert_eq!(risk::validate_asset_config(1, 18), Ok(()));
+    assert_eq!(
+        risk::validate_asset_config(0, 7),
+        Err(VaultError::InvalidAssetConfig)
+    );
+    assert_eq!(
+        risk::validate_asset_config(7, 0),
+        Err(VaultError::InvalidAssetConfig)
+    );
+    assert_eq!(
+        risk::validate_asset_config(19, 7),
+        Err(VaultError::InvalidAssetConfig)
+    );
+}
+
+#[test]
+fn test_position_liquidation_threshold_skips_empty_collateral() {
+    let (env, client, _admin, user, token_admin, _pool, oracle, token_id) = setup_env();
+    client.set_asset_config(&token_id, &7, &7, &7_000, &8_000);
+    oracle.set_price(&token_id, &10_000_000, &1000);
+    token_admin.mint(&user, &1_000);
+    client.deposit(&user, &token_id, &500);
+
+    let lt = env.as_contract(&client.address, || {
+        risk::position_liquidation_threshold_bps(&env, &user)
+    });
+    assert_eq!(lt, Ok(8_000));
+}
+
+#[test]
+fn test_post_withdraw_health_validation_and_outcomes() {
+    let (env, client, _admin, user, token_admin, _pool, oracle, token_id) = setup_env();
+
+    // Zero debt is healthy without loading a position. Invalid nonzero requests
+    // and missing positions are reported explicitly.
+    assert_eq!(
+        env.as_contract(&client.address, || {
+            risk::is_post_withdraw_healthy(&env, &user, &token_id, 0, 0)
+        }),
+        Ok(true)
+    );
+    assert_eq!(
+        env.as_contract(&client.address, || {
+            risk::is_post_withdraw_healthy(&env, &user, &token_id, 0, 1)
+        }),
+        Err(VaultError::InvalidAmount)
+    );
+    assert_eq!(
+        env.as_contract(&client.address, || {
+            risk::is_post_withdraw_healthy(&env, &user, &token_id, 1, 1)
+        }),
+        Err(VaultError::NoPosition)
+    );
+
+    client.set_asset_config(&token_id, &7, &7, &7_000, &8_000);
+    oracle.set_price(&token_id, &10_000_000, &1000);
+    token_admin.mint(&user, &1_000);
+    client.deposit(&user, &token_id, &500);
+    assert_eq!(
+        env.as_contract(&client.address, || risk::is_post_withdraw_healthy(
+            &env, &user, &token_id, 501, 1
+        )),
+        Err(VaultError::InsufficientCollateral)
+    );
+    assert_eq!(
+        env.as_contract(&client.address, || risk::is_post_withdraw_healthy(
+            &env, &user, &token_id, 100, 100
+        )),
+        Ok(true)
+    );
+    assert_eq!(
+        env.as_contract(&client.address, || risk::is_post_withdraw_healthy(
+            &env, &user, &token_id, 500, 1
+        )),
+        Ok(false)
+    );
+}
+
+#[test]
+fn test_health_factor_rejects_negative_debt() {
+    let (env, client, _admin, user, token_admin, _pool, oracle, token_id) = setup_env();
+    oracle.set_price(&token_id, &10_000_000, &1000);
+    token_admin.mint(&user, &1_000);
+    client.deposit(&user, &token_id, &500);
+
+    assert_eq!(
+        env.as_contract(&client.address, || risk::health_factor_bps(&env, &user, -1)),
+        Err(VaultError::InvalidAmount)
+    );
 }

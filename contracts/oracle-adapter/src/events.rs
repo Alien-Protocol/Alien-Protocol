@@ -23,18 +23,6 @@ pub struct AdminChanged {
 }
 #[contractevent]
 #[derive(Clone, Debug, PartialEq)]
-pub struct Paused {
-    pub by: Address,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, PartialEq)]
-pub struct Unpaused {
-    pub by: Address,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, PartialEq)]
 pub struct FeederAdded {
     pub feeder: Address,
 }
@@ -48,4 +36,23 @@ pub struct FeederRemoved {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StalenessThresholdUpdated {
     pub threshold: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderUpdated {
+    pub name: soroban_sdk::Symbol,
+    pub address: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderRemoved {
+    pub name: soroban_sdk::Symbol,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Upgraded {
+    pub wasm_hash: soroban_sdk::BytesN<32>,
 }

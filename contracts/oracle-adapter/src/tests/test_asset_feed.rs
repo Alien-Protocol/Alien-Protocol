@@ -61,6 +61,35 @@ fn test_set_asset_feed_requires_admin() {
 }
 
 #[test]
+fn test_remapping_asset_moves_it_between_feed_indexes() {
+    let (env, client, admin) = setup_env();
+    let asset = Address::generate(&env);
+    let first_feed = Symbol::new(&env, "BTC");
+    let second_feed = Symbol::new(&env, "ETH");
+
+    client.set_asset_feed(&admin, &asset, &first_feed);
+    client.set_asset_feed(&admin, &asset, &second_feed);
+
+    assert_eq!(client.get_asset_feed(&asset), Some(second_feed.clone()));
+    let first_assets = env.as_contract(&client.address, || {
+        crate::storage::get_feed_assets(&env, &first_feed)
+    });
+    let second_assets = env.as_contract(&client.address, || {
+        crate::storage::get_feed_assets(&env, &second_feed)
+    });
+    assert_eq!(first_assets.len(), 0);
+    assert_eq!(second_assets.len(), 1);
+    assert_eq!(second_assets.get(0), Some(asset.clone()));
+
+    // Reapplying the same mapping is idempotent and does not duplicate entries.
+    client.set_asset_feed(&admin, &asset, &second_feed);
+    let assets = env.as_contract(&client.address, || {
+        crate::storage::get_feed_assets(&env, &second_feed)
+    });
+    assert_eq!(assets.len(), 1);
+}
+
+#[test]
 fn test_get_price_uses_mapped_feed() {
     let (env, client, admin) = setup_env();
     setup_redstone(&env, &client, &admin);
