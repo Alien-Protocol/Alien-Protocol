@@ -1,12 +1,190 @@
 # Contract architecture
 
-The vault owns collateral, the pool owns debt and liquidity, and the oracle supplies prices. A fourth contract settles unhealthy positions by calling all three. The [contract diagram](../README.md#follow-a-borrowing-limit-across-three-contracts) shows the direction of the calls.
+Five contracts, one shared library. Each contract owns a single responsibility — no contract holds state it doesn't govern.
+
+## Contract interaction map
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"background": "#0B1020", "lineColor": "#A78BFA", "textColor": "#F8FAFC"}}}%%
+flowchart TD
+    U([User])
+    V[Collateral Vault]
+    P[Lending Pool]
+    O[Oracle Adapter]
+    E[Liquidation Engine]
+    F[Deployment Factory]
+
+    U -->|deposit / withdraw| V
+    U -->|borrow / repay / supply| P
+    V -->|price request| O
+    E -->|price request| O
+    E -->|seize collateral| V
+    E -->|repay debt| P
+    P -->|check health| V
+    F -->|"deploy + init"| V & P & O & E
+
+    classDef user    fill:#0891B2,stroke:#67E8F9,color:#fff
+    classDef vault   fill:#7C3AED,stroke:#C4B5FD,color:#fff
+    classDef pool    fill:#2563EB,stroke:#93C5FD,color:#fff
+    classDef oracle  fill:#D97706,stroke:#FDE68A,color:#fff
+    classDef engine  fill:#DC2626,stroke:#FCA5A5,color:#fff
+    classDef factory fill:#374151,stroke:#9CA3AF,color:#fff
+    class U user
+    class V vault
+    class P pool
+    class O oracle
+    class E engine
+    class F factory
+```
+
+## Collateral Vault
+
+Holds collateral tokens, enforces risk parameters, and gates withdrawals by health.
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"background": "#0B1020", "lineColor": "#A78BFA", "textColor": "#F8FAFC"}}}%%
+sequenceDiagram
+    actor User
+    participant Vault
+    participant Oracle
+
+    User->>Vault: deposit(asset, amount)
+    Vault-->>User: position updated
+
+    User->>Vault: withdraw(asset, amount)
+    Vault->>Oracle: get_price_or_fail(asset)
+    Oracle-->>Vault: price
+    Vault-->>User: tokens (if health factor ≥ 10 000 bps)
+```
+
+**Key entry points:** `deposit` · `withdraw` · `get_position` · `health_factor_for_debt` · `seize_collateral`
+
+Risk metadata (`max_ltv`, `liquidation_threshold`) is locked while any user holds that asset as collateral.
+
+---
+
+## Lending Pool
+
+Manages USDC liquidity, lender shares, and borrower debt.
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"background": "#0B1020", "lineColor": "#A78BFA", "textColor": "#F8FAFC"}}}%%
+sequenceDiagram
+    actor Lender
+    actor Borrower
+    participant Pool
+    participant Vault
+
+    Lender->>Pool: supply(amount)
+    Pool-->>Lender: shares minted
+
+    Borrower->>Pool: borrow(amount)
+    Pool->>Vault: health_factor_for_debt(user, debt)
+    Vault-->>Pool: health factor
+    Pool-->>Borrower: USDC (if position supports it)
+
+    Borrower->>Pool: repay(amount)
+    Pool-->>Borrower: debt reduced (interest first)
+```
+
+**Key entry points:** `supply` · `withdraw_liquidity` · `borrow` · `repay` · `get_user_debt` · `calculate_limit`
+
+Fixed linear APR. Each accrual carries fractional base units forward. Paid interest increases lender share value pro rata.
+
+---
+
+## Oracle Adapter
+
+Resolves a fresh price for each asset from RedStone (pull/push) or Reflector, with staleness validation.
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"background": "#0B1020", "lineColor": "#A78BFA", "textColor": "#F8FAFC"}}}%%
+flowchart LR
+    A[Caller] -->|get_price_or_fail| OA[Oracle Adapter]
+    OA --> RS[RedStone Feed]
+    OA --> RF[Reflector Feed]
+    RS & RF -->|"raw price + timestamp"| OA
+    OA -->|scaled price| A
+    OA -->|fail-closed on stale| ERR[Error]
+```
+
+**Key entry points:** `get_price_or_fail` · `get_display_price` · `get_price_sources` · `publish_price`
+
+Prices are scaled to vault precision. A read fails closed if the timestamp exceeds the configured staleness window (default 3 600 s).
+
+---
+
+## Liquidation Engine
+
+For the proposed direct-buy, Soroswap and Dutch auction routes, see the [RWA liquidation contributor guide](liquidations.md).
+
+Checks position health and settles unhealthy positions atomically.
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"background": "#0B1020", "lineColor": "#A78BFA", "textColor": "#F8FAFC"}}}%%
+sequenceDiagram
+    actor Liquidator
+    participant Engine
+    participant Oracle
+    participant Pool
+    participant Vault
+
+    Liquidator->>Engine: liquidate(borrower, repay_amount, collateral_asset)
+    Engine->>Oracle: get_price_or_fail(assets)
+    Oracle-->>Engine: prices
+    Engine->>Pool: repay on behalf of borrower
+    Pool-->>Engine: debt reduced
+    Engine->>Vault: seize_collateral(borrower, liquidator, basket)
+    Vault-->>Liquidator: collateral + 8% bonus
+```
+
+**Key entry points:** `liquidate` · `is_liquidatable` · `calculate_partial_repayment`
+
+Targets health factor of 11 000 bps after settlement. Full liquidation permitted when partial leaves dust. A failed transfer rolls back the entire sequence.
+
+---
+
+## Deployment Factory
+
+Deploys and initializes all four protocol contracts atomically in one transaction.
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"background": "#0B1020", "lineColor": "#A78BFA", "textColor": "#F8FAFC"}}}%%
+flowchart LR
+    Admin -->|"deploy + config"| Factory
+    Factory -->|"upload + init"| Vault & Pool & Oracle & Engine
+```
+
+**Key entry point:** `deploy(admin, salt, wasm_hash, config)`
+
+The standard workflow uses Caatinga directly (see [deployment guide](deployment.md)). The factory is an alternative atomic API — not the primary rehearsal path.
+
+---
+
+## Which contract do I call?
+
+| Contract | What it does | Where to start |
+| --- | --- | --- |
+| [Collateral vault](../contracts/collateral-vault/src/lib.rs) | Holds collateral tokens and records each wallet’s balance. Checks whether a withdrawal leaves enough collateral to cover debt. | `deposit`, `get_position`, `withdraw` |
+| [Lending pool](../contracts/lending-pool/src/lib.rs) | Holds the USDC available to lend, tracks suppliers’ shares, and records borrowers’ principal and interest. | `supply`, `calculate_limit`, `borrow`, `get_user_debt`, `repay` |
+| [Oracle adapter](../contracts/oracle-adapter/src/lib.rs) | Looks up the configured feed for each asset, checks its timestamp, and scales its price to the precision the vault expects. | `get_price_sources`, `get_price_or_fail`, `get_display_price` |
+| [Liquidation engine](../contracts/liquidation-engine/src/lib.rs) | Checks an unhealthy position, calculates how much debt a liquidator can repay, and coordinates repayment and collateral seizure. | `is_liquidatable`, `calculate_partial_repayment`, `liquidate` |
+| [Deployment factory](../contracts/deployment-factory/src/lib.rs) | Provides an alternative way to deploy and initialize an instance in one transaction. Caatinga’s configured workflow deploys the protocol instances directly. | `deploy` |
+
+## Follow one position
+
+1. **Supply and deposit.** A lender supplies USDC to the pool. A borrower deposits a token the vault accepts. The lender can read their redeemable balance with `get_user_supply`. The borrower can inspect their collateral with `get_position`.
+2. **Value the collateral.** The pool asks the vault for the position’s value. The vault asks the oracle for a fresh price. For example, at an illustrative price of $0.06, 1,000 CETES are worth $60. With a 70% maximum loan-to-value ratio and zero debt, the collateral supports up to $42 of borrowing, subject to available USDC liquidity. These numbers illustrate the calculation. Read the asset’s actual parameters with `get_asset_config`.
+3. **Borrow and repay.** The borrower authorizes the loan. The pool checks that origination is allowed and that the position supports the debt, then sends USDC. Interest accrues on principal. Repayment pays interest first. The borrower can withdraw collateral when the vault’s safety check permits it.
+4. **Liquidate an unhealthy position.** If the collateral falls far enough in value, a liquidator can authorize repayment in exchange for collateral. The engine calls the pool and vault in the same transaction. The vault checks the engine’s authority, and a failed payment rolls back the collateral transfer. The [integration tests](../contracts/liquidation-engine/src/tests/test_engine_integration.rs) exercise this sequence, including a price crash and a failed settlement.
 
 ## Testnet pricing
 
 CETES uses RedStone. USDC and EURC use Reflector. An oracle feed provides a valuation; enabling an asset as collateral also requires a vault risk configuration. USTRY was demonstrated with a manual Testnet observation of $1.08. That observation expires for risk calculations under the same 3,600-second freshness limit. A display quote can show an older observation with its timestamp. Borrowing and liquidation use the strict price read. See the [feed guide](oracle-sources.md).
 
 ## Wiring a pool
+
+The standard Caatinga workflow is in the [deployment guide](deployment.md). The factory procedure below is an alternative atomic deployment API, not the challenge rehearsal procedure.
 
 1. Upload the release WASMs. Deploy the stateless `deployment-factory` with an empty constructor. Select a signing admin and four distinct 32-byte salts. Each protocol address derives from the admin and its salt. Use those predicted addresses to wire the four instances.
 2. Call the factory's `deploy(admin, salt, wasm_hash, config)` once per protocol contract. Pass the initializer arguments **after** the admin in `config`, in the order below. The factory supplies the admin to both the constructor and initializer. Both calls execute in one transaction. For direct deployment, supply the intended admin to the constructor and have that same identity authorize initialization.
@@ -61,7 +239,7 @@ resuming deposits, borrowing, or liquidation. Provider and token contracts are
 external dependencies and can change behavior independently, so monitor their
 precision, availability, issuer policy, and freshness assumptions.
 
-Run `make check` locally. For settlement against compiled release artifacts, run `make test-wasm`.
+Run `npm test`, `npm run contracts:fmt`, and `npm run contracts:lint` locally. For settlement against compiled release artifacts, run `npm run contracts:test:wasm`.
 
 ## Vault upgrades and index migration
 
