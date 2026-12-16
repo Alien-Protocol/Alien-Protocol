@@ -38,6 +38,7 @@ stellar --version
 Run the existing test suite before making changes:
 
 ```bash
+cargo build --locked -p collateral-vault -p oracle-adapter --target wasm32v1-none --release
 cargo test --workspace --all-features
 ```
 
@@ -136,7 +137,7 @@ Format and lint the workspace:
 
 ```bash
 cargo fmt --all --check
-cargo build -p collateral-vault --target wasm32v1-none --release
+cargo build --locked -p collateral-vault -p oracle-adapter --target wasm32v1-none --release
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo check --workspace
 ```
@@ -144,6 +145,7 @@ cargo check --workspace
 Run all native contract tests:
 
 ```bash
+cargo build --locked -p collateral-vault -p oracle-adapter --target wasm32v1-none --release
 cargo test --workspace --all-features
 ```
 
