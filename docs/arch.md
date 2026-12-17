@@ -116,9 +116,7 @@ Prices are scaled to vault precision. A read fails closed if the timestamp excee
 
 ## Liquidation Engine
 
-For the proposed direct-buy, Soroswap and Dutch auction routes, see the [RWA liquidation contributor guide](liquidations.md).
-
-Checks position health and settles unhealthy positions atomically.
+Checks position health and settles unhealthy positions atomically across a shared `Vault` and `Pool` boundary. Today the deployed engine supports `liquidate(liquidator, user, max_repay_amount)`. The Issue #891 design extends this engine with three coexisting execution routes—**Protected Direct Buy**, **Soroswap Execution**, and **Dutch Auction**—all settling against the same live debt and collateral. For the full economic specification, worked examples, and state transition table, see the [RWA liquidation specification](liquidations.md).
 
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"background": "#0B1020", "lineColor": "#A78BFA", "textColor": "#F8FAFC"}}}%%
@@ -126,19 +124,29 @@ sequenceDiagram
     actor Liquidator
     participant Engine
     participant Oracle
-    participant Pool
     participant Vault
+    participant Pool
 
-    Liquidator->>Engine: liquidate(borrower, repay_amount, collateral_asset)
+    Liquidator->>Engine: liquidate(liquidator, user, max_repay_amount)
+    Engine->>Pool: get_user_debt(user)
+    Engine->>Vault: get_health_factor / get_position(user)
     Engine->>Oracle: get_price_or_fail(assets)
     Oracle-->>Engine: prices
-    Engine->>Pool: repay on behalf of borrower
-    Pool-->>Engine: debt reduced
-    Engine->>Vault: seize_collateral(borrower, liquidator, basket)
-    Vault-->>Liquidator: collateral + 8% bonus
+    Engine->>Vault: seize_batch(engine, user, pool, oracle, basket)
+    Vault-->>Engine: seized collateral
+    Engine->>Liquidator: transfer collateral (+ 8% bonus)
+    Engine->>Pool: repay_for(liquidator, user, borrow_asset, repay)
+    Pool->>Liquidator: pull USDC payment
+    Pool-->>Engine: debt reduced (interest first)
 ```
 
-**Key entry points:** `liquidate` · `is_liquidatable` · `calculate_partial_repayment`
+### Multi-route custody and funding boundaries (#891)
+
+- **Existing `liquidate` & Protected Direct Buy:** The direct buyer fronts USDC directly to `Pool` via `repay_for`. `Engine` only takes transient custody of seized collateral between `Vault.seize_batch` and forwarding to the buyer; `Engine` never holds USDC. Direct buy remains available before an auction opens, while a lot is open, and after an auction expires.
+- **Soroswap Execution:** No external buyer fronts USDC. `Engine` seizes the capped collateral basket from `Vault`, swaps it on the pinned Soroswap router (`recipient = Engine`, enforcing `actual_out >= min_out >= repay` and expiry), authorizes `Pool.repay_for(engine, user, borrow_asset, repay)` once, and transfers any `surplus = actual_out - repay` to the borrower (minus any configured executor reward, `0` bps by default). If any leg fails, the entire Soroban transaction rolls back.
+- **Dutch Auction:** Opening or expiring a lot moves **no funds and no collateral**—collateral stays in `Vault` and the borrower remains free to cure via `Pool.repay` or `Vault.deposit`. When an eligible bidder accepts the live descending price (partial or full fill), the bidder fronts USDC directly to `Pool` via `repay_for` and receives the purchased collateral slice from `Vault` through `Engine`.
+
+**Implemented entry points:** `liquidate` · `is_liquidatable` · `calculate_partial_repayment` · `calculate_bonus`
 
 Targets health factor of 11 000 bps after settlement. Full liquidation permitted when partial leaves dust. A failed transfer rolls back the entire sequence.
 
@@ -201,6 +209,8 @@ The pool charges fixed linear APR on principal. Each accrual carries fractional 
 
 The vault evaluates a multi-asset seizure against the position before the first transfer. The configured engine submits the basket and both dependency addresses in one call. The liquidation solver targets a health factor of 11,000 basis points, normally up to 50% of debt. It permits full settlement when the capped solution leaves dust or insufficient health. A caller may request a smaller repayment, so the target is not guaranteed. The liquidator signs the engine call, the nested pool repayment and the token transfer to the pool. Seizure uses an 8% bonus rounded up. If collateral cannot cover the entire debt plus bonus, the quote caps repayment at the amount it can cover and preserves at least the pool's minimum residual debt. The borrower still owes the remainder. A position too small for any permitted partial payment requires borrower or third-party repayment. Unpaid principal reduces the cash lenders can redeem. If rounding to an indivisible token would exceed the quoted seizure by a whole quote base unit, the engine rejects the amount. Simulate settlement to select a representable amount for that asset. A failed settlement rolls back token and position changes.
 
+Under the Issue #891 multi-route specification ([liquidations.md](liquidations.md)), Protected Direct Buy, Soroswap execution, and Dutch auction fills share these same live `Vault` and `Pool` solvency, close-factor, minimum residual debt, and atomic-rollback rules: direct buys preserve the 8% bonus, Soroswap swaps return any surplus above settled `repay` to the borrower, and Dutch auctions descend in BPS of oracle value toward a configured price floor (`8,000` bps default) with zero fund custody until a bidder fills.
+
 ## Operations and recovery
 
 - Borrowing requires both an active pool and permission from its configured vault. Switching the vault to another pool requires the old pool to confirm zero outstanding principal. A pool with outstanding principal also rejects a vault change. A failure to read debt or health propagates to liquidation eligibility callers.
@@ -214,11 +224,14 @@ The vault evaluates a multi-asset seizure against the position before the first 
 ## Composability and upgrade risks
 
 The vault, pool, oracle, liquidation engine, and token contracts are separate
-trust boundaries. Every configured dependency address must be verified before
-initialization and after an upgrade; a malicious or incompatible replacement
-can return false health data, reject settlement, or redirect token transfers.
-Dependency rotation is admin-controlled and should be simulated with zero-debt
-and active-position cases before submission.
+trust boundaries (and when the Soroswap liquidation route in
+[liquidations.md](liquidations.md) is enabled, the pinned Soroswap router and
+execution pools form an additional external trust boundary). Every configured
+dependency address must be verified before initialization and after an upgrade;
+a malicious or incompatible replacement can return false health data, reject
+settlement, or redirect token transfers. Dependency rotation is admin-controlled
+and should be simulated with zero-debt and active-position cases before
+submission.
 
 Cross-contract calls are external call boundaries. Soroban rolls back the whole
 transaction when a nested call fails, but callers must still validate returned
