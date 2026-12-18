@@ -276,3 +276,77 @@ fn test_legacy_position_can_open_auction_and_borrower_can_still_repay() {
         COLLATERAL_DEPOSIT + 1_000_000_000
     );
 }
+
+#[test]
+fn test_preview_auction_fill_tracks_descending_price_and_bounds_to_lot() {
+    let s = setup_position(true);
+    let lot = s.engine.open_auction(&s.user);
+
+    // At start (t = 1_000): price_bps = 10_000 (100% of oracle $0.60).
+    assert_eq!(s.engine.get_auction_price_bps(&lot.lot_id), 10_000);
+
+    let partial_repay = 1_000_000_000i128; // $100
+    let quote_start = s.engine.preview_auction_fill(&lot.lot_id, &partial_repay);
+    assert_eq!(quote_start.lot_id, lot.lot_id);
+    assert_eq!(quote_start.lot_version, lot.version);
+    assert_eq!(quote_start.price_bps, 10_000);
+    assert_eq!(quote_start.repay_amount, partial_repay);
+    assert_eq!(
+        quote_start.remaining_repay_after,
+        lot.remaining_repay - partial_repay
+    );
+    let tokens_at_start = quote_start.collateral_out.get(0).unwrap().amount;
+    // $100 / $0.60 = 166.6666666 tokens -> floor = 1_666_666_666
+    assert_eq!(tokens_at_start, 1_666_666_666);
+
+    // At midpoint (t = 2_800): price_bps = 9_000 (10% discount) -> more collateral per USDC.
+    let mid_ts = lot.started_at + DEFAULT_AUCTION_DURATION_SECS / 2;
+    s.env.ledger().set_timestamp(mid_ts);
+    s.oracle.set_price(
+        &s.admin,
+        &s.collateral_token,
+        &CRASHED_COLLATERAL_PRICE,
+        &mid_ts,
+    );
+    assert_eq!(s.engine.get_auction_price_bps(&lot.lot_id), 9_000);
+
+    let quote_mid = s.engine.preview_auction_fill(&lot.lot_id, &partial_repay);
+    assert_eq!(quote_mid.price_bps, 9_000);
+    let tokens_at_mid = quote_mid.collateral_out.get(0).unwrap().amount;
+    assert!(tokens_at_mid > tokens_at_start);
+
+    // Oversized purchase request is bounded to `lot.remaining_repay`.
+    let debt_before_preview = s.pool.get_user_debt(&s.user);
+    let oversized = s
+        .engine
+        .preview_auction_fill(&lot.lot_id, &(lot.remaining_repay + 999_999_999));
+    assert_eq!(oversized.repay_amount, lot.remaining_repay);
+    assert_eq!(oversized.remaining_repay_after, 0);
+
+    // Preview is strictly read-only: lot state and borrower debt are unchanged.
+    assert_eq!(
+        s.engine
+            .get_auction_lot(&lot.lot_id)
+            .unwrap()
+            .remaining_repay,
+        lot.remaining_repay
+    );
+    assert_eq!(s.pool.get_user_debt(&s.user), debt_before_preview);
+
+    // At expiry, both price query and preview reject with AuctionExpired.
+    s.env.ledger().set_timestamp(lot.expires_at);
+    assert_eq!(
+        s.engine
+            .try_get_auction_price_bps(&lot.lot_id)
+            .unwrap_err()
+            .unwrap(),
+        EngineError::AuctionExpired
+    );
+    assert_eq!(
+        s.engine
+            .try_preview_auction_fill(&lot.lot_id, &partial_repay)
+            .unwrap_err()
+            .unwrap(),
+        EngineError::AuctionExpired
+    );
+}
