@@ -1,4 +1,5 @@
-use soroban_sdk::{contracttype, Address};
+use shared::CollateralAsset;
+use soroban_sdk::{contracttype, Address, Vec};
 
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -7,6 +8,14 @@ pub enum DataKey {
     Vault,
     Pool,
     Oracle,
+    /// Monotonic counter for stable Dutch auction lot identifiers.
+    NextLotId,
+    /// Persisted Dutch auction lot record keyed by stable `lot_id`.
+    Lot(u64),
+    /// Active Dutch auction `lot_id` pointer keyed by borrower address.
+    ActiveLot(Address),
+    /// Monotonic per-borrower lot version counter (never resets).
+    LotVersion(Address),
 }
 
 #[contracttype]
@@ -16,4 +25,38 @@ pub struct LiquidationResult {
     pub repaid: i128,
     pub seized: i128,
     pub bonus: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuctionStatus {
+    Open,
+    Filled,
+    Expired,
+    Cured,
+    Superseded,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuctionParams {
+    pub duration_secs: u64,
+    pub start_price_bps: u32,
+    pub price_floor_bps: u32,
+    pub max_discount_bps: u32,
+    pub executor_reward_bps: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuctionLot {
+    pub lot_id: u64,
+    pub version: u64,
+    pub borrower: Address,
+    pub basket: Vec<CollateralAsset>,
+    pub remaining_repay: i128,
+    pub params: AuctionParams,
+    pub started_at: u64,
+    pub expires_at: u64,
+    pub status: AuctionStatus,
 }

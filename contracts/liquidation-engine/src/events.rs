@@ -49,3 +49,26 @@ pub struct OracleUpdated {
     pub old_oracle: Address,
     pub new_oracle: Address,
 }
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuctionOpened {
+    #[topic]
+    pub borrower: Address,
+    #[topic]
+    pub lot_id: u64,
+    pub version: u64,
+    pub remaining_repay: i128,
+    pub started_at: u64,
+    pub expires_at: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuctionExpired {
+    #[topic]
+    pub borrower: Address,
+    #[topic]
+    pub lot_id: u64,
+    pub version: u64,
+}
