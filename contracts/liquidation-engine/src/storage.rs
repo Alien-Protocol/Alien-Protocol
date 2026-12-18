@@ -37,3 +37,11 @@ pub fn get_oracle(env: &Env) -> Option<Address> {
 pub fn set_oracle(env: &Env, oracle: &Address) {
     env.storage().persistent().set(&DataKey::Oracle, oracle);
 }
+
+pub fn get_router(env: &Env) -> Option<Address> {
+    env.storage().persistent().get(&DataKey::Router)
+}
+
+pub fn set_router(env: &Env, router: &Address) {
+    env.storage().persistent().set(&DataKey::Router, router);
+}

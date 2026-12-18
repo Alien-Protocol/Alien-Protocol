@@ -1,5 +1,5 @@
 #![no_std]
-use soroban_sdk::{contract, contractimpl, Address, Env};
+use soroban_sdk::{contract, contractimpl, Address, Env, Vec};
 
 use errors::EngineError;
 use types::LiquidationResult;
@@ -84,6 +84,25 @@ impl LiquidationContract {
             Err(e) => soroban_sdk::panic_with_error!(&env, e),
         }
     }
+
+    /// Execute a verified Soroswap along an approved route and return the
+    /// actual output amount delivered to `recipient`.
+    ///
+    /// Enforces swap limits: bound router, deadline, path length, output asset
+    /// (must be the pool's borrow asset), exact input consumption, and minimum
+    /// output. On any violation the transaction reverts leaving balances and
+    /// allowances unchanged.
+    pub fn swap(
+        env: Env,
+        input_token: Address,
+        input_amount: i128,
+        recipient: Address,
+        min_out: i128,
+        path: Vec<Address>,
+        deadline: u64,
+    ) -> Result<i128, EngineError> {
+        swap::swap(env, input_token, input_amount, recipient, min_out, path, deadline)
+    }
 }
 
 mod admin;
@@ -91,6 +110,7 @@ mod errors;
 mod events;
 mod liquidate;
 mod storage;
+mod swap;
 #[cfg(test)]
 mod tests;
 mod types;

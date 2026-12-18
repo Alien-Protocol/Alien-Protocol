@@ -18,4 +18,16 @@ pub enum EngineError {
     /// The lending pool has `PauseFlag::Repay` set.
     PoolPaused = 11,
     RiskUnavailable = 12,
+    /// The swap deadline has passed.
+    SwapExpired = 13,
+    /// The swap path is empty or exceeds the maximum allowed length.
+    SwapInvalidPath = 14,
+    /// The swap path does not end in the pool's configured borrow asset.
+    SwapWrongOutputAsset = 15,
+    /// The actual swap output is below `min_out`.
+    SwapInsufficientOutput = 16,
+    /// The swap consumed a different input amount than requested.
+    SwapInputMismatch = 17,
+    /// The swap input amount or minimum output is not positive.
+    SwapInvalidAmount = 18,
 }
