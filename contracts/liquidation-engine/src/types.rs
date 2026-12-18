@@ -60,3 +60,15 @@ pub struct AuctionLot {
     pub expires_at: u64,
     pub status: AuctionStatus,
 }
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuctionFillQuote {
+    pub lot_id: u64,
+    pub lot_version: u64,
+    pub price_bps: u32,
+    pub repay_amount: i128,
+    pub seized_value_quote: i128,
+    pub collateral_out: Vec<CollateralAsset>,
+    pub remaining_repay_after: i128,
+}
