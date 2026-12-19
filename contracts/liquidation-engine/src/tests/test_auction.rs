@@ -290,10 +290,13 @@ fn test_preview_auction_fill_tracks_descending_price_and_bounds_to_lot() {
     assert_eq!(quote_start.lot_id, lot.lot_id);
     assert_eq!(quote_start.lot_version, lot.version);
     assert_eq!(quote_start.price_bps, 10_000);
-    assert_eq!(quote_start.repay_amount, partial_repay);
+    // Floor rounding on $100 / $0.60 yields 1_666_666_666 tokens worth 999_999_999 quote units,
+    // so repay_amount is capped to the covered quote value rather than overcharging by 1 unit.
+    assert_eq!(quote_start.repay_amount, 999_999_999);
+    assert_eq!(quote_start.seized_value_quote, 999_999_999);
     assert_eq!(
         quote_start.remaining_repay_after,
-        lot.remaining_repay - partial_repay
+        lot.remaining_repay - quote_start.repay_amount
     );
     let tokens_at_start = quote_start.collateral_out.get(0).unwrap().amount;
     // $100 / $0.60 = 166.6666666 tokens -> floor = 1_666_666_666
@@ -320,8 +323,12 @@ fn test_preview_auction_fill_tracks_descending_price_and_bounds_to_lot() {
     let oversized = s
         .engine
         .preview_auction_fill(&lot.lot_id, &(lot.remaining_repay + 999_999_999));
-    assert_eq!(oversized.repay_amount, lot.remaining_repay);
-    assert_eq!(oversized.remaining_repay_after, 0);
+    assert!(oversized.repay_amount <= lot.remaining_repay);
+    assert!(oversized.repay_amount > 0);
+    assert_eq!(
+        oversized.remaining_repay_after,
+        lot.remaining_repay - oversized.repay_amount
+    );
 
     // Preview is strictly read-only: lot state and borrower debt are unchanged.
     assert_eq!(
@@ -348,5 +355,42 @@ fn test_preview_auction_fill_tracks_descending_price_and_bounds_to_lot() {
             .unwrap_err()
             .unwrap(),
         EngineError::AuctionExpired
+    );
+}
+
+#[test]
+fn test_preview_auction_fill_rejects_dust_floor_rounding_to_zero_collateral_or_repay() {
+    let s = setup_position(true);
+    let lot = s.engine.open_auction(&s.user);
+
+    // At $0.60 (6_000_000 with 7 decimals) and price_bps = 10_000, a 1-unit repay yields
+    // 1 token with quote_value = 0 (floor rounding shortfall), so preview must reject instead
+    // of returning a nonzero repay with zero covered value.
+    assert_eq!(
+        s.engine
+            .try_preview_auction_fill(&lot.lot_id, &1)
+            .unwrap_err()
+            .unwrap(),
+        EngineError::InvalidAmount
+    );
+
+    // Near expiry (price_bps = 8_000), a 1-unit repay targets 2 quote units -> 3 tokens worth
+    // 1 quote unit (covered_quote = 1, remaining_quote = 1), which floors repay_amount =
+    // floor(1 * 8_000 / 10_000) = 0; preview must reject instead of returning repay_amount = 0
+    // with collateral_out populated.
+    let near_expiry = lot.expires_at - 1;
+    s.env.ledger().set_timestamp(near_expiry);
+    s.oracle.set_price(
+        &s.admin,
+        &s.collateral_token,
+        &CRASHED_COLLATERAL_PRICE,
+        &near_expiry,
+    );
+    assert_eq!(
+        s.engine
+            .try_preview_auction_fill(&lot.lot_id, &1)
+            .unwrap_err()
+            .unwrap(),
+        EngineError::InvalidAmount
     );
 }
