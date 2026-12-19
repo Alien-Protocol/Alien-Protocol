@@ -2,7 +2,7 @@
 use soroban_sdk::{contract, contractimpl, Address, Env};
 
 use errors::EngineError;
-use types::LiquidationResult;
+use types::{AuctionFillQuote, AuctionLot, LiquidationResult};
 
 #[contract]
 pub struct LiquidationContract;
@@ -84,9 +84,38 @@ impl LiquidationContract {
             Err(e) => soroban_sdk::panic_with_error!(&env, e),
         }
     }
+
+    pub fn open_auction(env: Env, user: Address) -> Result<AuctionLot, EngineError> {
+        auction::open_auction(env, user)
+    }
+
+    pub fn get_auction_lot(env: Env, lot_id: u64) -> Option<AuctionLot> {
+        auction::get_auction_lot(env, lot_id)
+    }
+
+    pub fn get_active_auction(env: Env, user: Address) -> Option<AuctionLot> {
+        auction::get_active_auction(env, user)
+    }
+
+    pub fn bump_auction_ttl(env: Env, lot_id: u64) -> Result<(), EngineError> {
+        auction::bump_auction_ttl(env, lot_id)
+    }
+
+    pub fn get_auction_price_bps(env: Env, lot_id: u64) -> Result<u32, EngineError> {
+        auction::get_auction_price_bps(env, lot_id)
+    }
+
+    pub fn preview_auction_fill(
+        env: Env,
+        lot_id: u64,
+        max_repay_amount: i128,
+    ) -> Result<AuctionFillQuote, EngineError> {
+        auction::preview_auction_fill(env, lot_id, max_repay_amount)
+    }
 }
 
 mod admin;
+mod auction;
 mod errors;
 mod events;
 mod liquidate;

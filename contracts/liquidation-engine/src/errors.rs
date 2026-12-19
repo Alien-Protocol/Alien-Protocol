@@ -18,4 +18,12 @@ pub enum EngineError {
     /// The lending pool has `PauseFlag::Repay` set.
     PoolPaused = 11,
     RiskUnavailable = 12,
+    /// An active, un-expired Dutch auction lot already exists for this borrower.
+    AuctionAlreadyOpen = 13,
+    /// No Dutch auction lot was found for the given identifier.
+    AuctionNotFound = 14,
+    /// The Dutch auction lot has reached or passed its expiry timestamp.
+    AuctionExpired = 15,
+    /// The supplied or snapshotted auction pricing parameters are out of bounds.
+    InvalidAuctionParams = 16,
 }
