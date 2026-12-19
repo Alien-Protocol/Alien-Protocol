@@ -441,7 +441,7 @@ pub fn preview_auction_fill(
             },
         );
 
-        if take_tokens > 0 {
+        if take_tokens > 0 && take_quote > 0 {
             covered_quote = covered_quote
                 .checked_add(take_quote)
                 .ok_or(EngineError::Overflow)?;
