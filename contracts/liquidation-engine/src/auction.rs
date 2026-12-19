@@ -422,7 +422,9 @@ pub fn preview_auction_fill(
                 asset_config.oracle_price_decimals,
             )
             .map_err(|_| EngineError::Overflow)?;
-            remaining_quote = 0;
+            remaining_quote = remaining_quote
+                .checked_sub(actual_quote)
+                .ok_or(EngineError::Overflow)?;
             (tokens, actual_quote)
         } else {
             remaining_quote = remaining_quote
@@ -458,6 +460,10 @@ pub fn preview_auction_fill(
             .ok_or(EngineError::Overflow)?
             .checked_div(BPS_DENOMINATOR)
             .ok_or(EngineError::Overflow)?;
+    }
+
+    if repay_amount <= 0 || collateral_out.is_empty() {
+        return Err(EngineError::InvalidAmount);
     }
 
     let remaining_repay_after = lot
