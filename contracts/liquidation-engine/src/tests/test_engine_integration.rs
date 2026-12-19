@@ -5,7 +5,7 @@
 use collateral_vault::{VaultContract, VaultContractClient};
 use lending_pool::{PoolContract, PoolContractClient};
 use soroban_sdk::testutils::{Address as _, Ledger};
-use soroban_sdk::{token, Address, Env};
+use soroban_sdk::{contract, contractimpl, contracttype, token, Address, Env};
 
 use super::super::*;
 use crate::errors::EngineError;
@@ -24,6 +24,72 @@ const LIQUIDITY_SUPPLY: i128 = 50_000_000_000;
 const BORROW_AMOUNT: i128 = 5_000_000_000;
 /// Ample borrow asset minted to the liquidator to execute liquidations.
 const LIQUIDATOR_FUNDS: i128 = 50_000_000_000;
+
+#[contracttype]
+enum BlockedTokenKey {
+    Balance(Address),
+    Blocked,
+}
+
+#[contract]
+struct BlockedTokenContract;
+
+#[contractimpl]
+impl BlockedTokenContract {
+    pub fn decimals(_env: Env) -> u32 {
+        7
+    }
+
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        let balance = env
+            .storage()
+            .persistent()
+            .get(&BlockedTokenKey::Balance(to.clone()))
+            .unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&BlockedTokenKey::Balance(to), &(balance + amount));
+    }
+
+    pub fn set_blocked(env: Env, address: Address) {
+        env.storage()
+            .persistent()
+            .set(&BlockedTokenKey::Blocked, &address);
+    }
+
+    pub fn balance(env: Env, address: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&BlockedTokenKey::Balance(address))
+            .unwrap_or(0)
+    }
+
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        from.require_auth();
+        let blocked: Option<Address> = env.storage().persistent().get(&BlockedTokenKey::Blocked);
+        if blocked == Some(to.clone()) {
+            panic!("blocked recipient");
+        }
+        let from_balance = Self::balance(env.clone(), from.clone());
+        let to_balance = Self::balance(env.clone(), to.clone());
+        env.storage()
+            .persistent()
+            .set(&BlockedTokenKey::Balance(from), &(from_balance - amount));
+        env.storage()
+            .persistent()
+            .set(&BlockedTokenKey::Balance(to), &(to_balance + amount));
+    }
+}
+
+#[soroban_sdk::contractclient(name = "BlockedTokenClient")]
+#[allow(dead_code)]
+trait BlockedToken {
+    fn decimals(env: Env) -> u32;
+    fn mint(env: Env, to: Address, amount: i128);
+    fn set_blocked(env: Env, address: Address);
+    fn balance(env: Env, address: Address) -> i128;
+    fn transfer(env: Env, from: Address, to: Address, amount: i128);
+}
 
 #[allow(dead_code)]
 struct TestSetup {
@@ -297,15 +363,18 @@ fn test_liquidation_bonus_is_eight_percent_of_repaid_value() {
 
     let liquidator_borrow_before = borrow_client.balance(&liquidator);
     let liquidator_collateral_before = collateral_client.balance(&liquidator);
+    let pool_borrow_before = borrow_client.balance(&pool.address);
 
     let result = engine.liquidate(&liquidator, &user, &i128::MAX);
 
     let liquidator_borrow_after = borrow_client.balance(&liquidator);
     let liquidator_collateral_after = collateral_client.balance(&liquidator);
+    let pool_borrow_after = borrow_client.balance(&pool.address);
 
     // Liquidator paid exactly `result.repaid` of borrow asset
     let borrow_spent = liquidator_borrow_before - liquidator_borrow_after;
     assert_eq!(borrow_spent, result.repaid);
+    assert_eq!(pool_borrow_after - pool_borrow_before, result.repaid);
 
     // Liquidator received collateral tokens
     let collateral_received = liquidator_collateral_after - liquidator_collateral_before;
@@ -510,6 +579,37 @@ fn failed_final_payment_rolls_back_collateral_movements() {
         COLLATERAL_DEPOSIT
     );
     assert_eq!(t.pool.get_user_debt(&t.user), BORROW_AMOUNT);
+}
+
+#[test]
+fn failed_collateral_delivery_rolls_back_entire_fill() {
+    let t = setup();
+    let blocked_token = t.env.register(BlockedTokenContract, ());
+    let blocked_client = BlockedTokenClient::new(&t.env, &blocked_token);
+    blocked_client.set_blocked(&t.liquidator);
+    blocked_client.mint(&t.user, &COLLATERAL_DEPOSIT);
+    t.vault
+        .add_supported_asset(&blocked_token, &shared::AssetConfig::default());
+    t.oracle
+        .set_price(&t.admin, &blocked_token, &INITIAL_COLLATERAL_PRICE, &997);
+    t.vault
+        .deposit(&t.user, &blocked_token, &COLLATERAL_DEPOSIT);
+    t.pool.borrow(&t.user, &t.borrow_token, &BORROW_AMOUNT);
+    t.oracle
+        .set_price(&t.admin, &blocked_token, &6_000_000, &1000);
+
+    assert!(t
+        .engine
+        .try_liquidate(&t.liquidator, &t.user, &i128::MAX)
+        .is_err());
+    assert_eq!(blocked_client.balance(&t.liquidator), 0);
+    assert_eq!(blocked_client.balance(&t.vault.address), COLLATERAL_DEPOSIT);
+    assert_eq!(
+        t.vault.get_position_balance(&t.user, &blocked_token),
+        COLLATERAL_DEPOSIT
+    );
+    assert_eq!(t.pool.get_user_debt(&t.user), BORROW_AMOUNT);
+    assert_eq!(t.borrow_client.balance(&t.liquidator), LIQUIDATOR_FUNDS);
 }
 
 #[test]
