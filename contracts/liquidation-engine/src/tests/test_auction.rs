@@ -374,10 +374,10 @@ fn test_preview_auction_fill_rejects_dust_floor_rounding_to_zero_collateral_or_r
         EngineError::InvalidAmount
     );
 
-    // Near expiry (price_bps = 8_000), a 1-unit repay targets 2 quote units -> 3 tokens worth
-    // 1 quote unit (covered_quote = 1, remaining_quote = 1), which floors repay_amount =
-    // floor(1 * 8_000 / 10_000) = 0; preview must reject instead of returning repay_amount = 0
-    // with collateral_out populated.
+    // Near expiry (price_bps = 8_001), a 2-unit repay targets floor(20_000 / 8_001) = 2 quote
+    // units -> 3 tokens worth 1 quote unit (covered_quote = 1, remaining_quote = 1), which
+    // floors repay_amount = floor(1 * 8_001 / 10_000) = 0; preview must reject instead of
+    // returning repay_amount = 0 with collateral_out populated.
     let near_expiry = lot.expires_at - 1;
     s.env.ledger().set_timestamp(near_expiry);
     s.oracle.set_price(
@@ -388,7 +388,7 @@ fn test_preview_auction_fill_rejects_dust_floor_rounding_to_zero_collateral_or_r
     );
     assert_eq!(
         s.engine
-            .try_preview_auction_fill(&lot.lot_id, &1)
+            .try_preview_auction_fill(&lot.lot_id, &2)
             .unwrap_err()
             .unwrap(),
         EngineError::InvalidAmount
