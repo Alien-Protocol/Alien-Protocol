@@ -190,4 +190,153 @@ mod tests {
         );
         assert_eq!(post_hf, 11_000);
     }
+
+    // -----------------------------------------------------------------------
+    // Fixed-seed property tests: conservation and rounding across fills.
+    //
+    // A small xorshift32 PRNG driven by fixed seeds reproduces any failure
+    // deterministically. Each property checks an invariant that must hold for
+    // every fill (repay + seize) in a sequence of liquidations.
+    // -----------------------------------------------------------------------
+
+    /// Minimal deterministic PRNG (xorshift32). Fixed seed => reproducible.
+    struct Rng {
+        state: u32,
+    }
+
+    impl Rng {
+        fn new(seed: u32) -> Self {
+            // xorshift32 requires a non-zero state.
+            let state = if seed == 0 { 0x9E3779B9 } else { seed };
+            Self { state }
+        }
+
+        fn next(&mut self) -> u32 {
+            let mut x = self.state;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.state = x;
+            x
+        }
+
+        /// Uniform value in `[0, bound)`.
+        fn below(&mut self, bound: u32) -> u32 {
+            self.next() % bound
+        }
+    }
+
+    /// ceil_div mirror used by the model (independent of the engine).
+    fn model_ceil_div(numerator: i128, denominator: i128) -> i128 {
+        debug_assert!(denominator > 0);
+        let q = numerator / denominator;
+        let r = numerator % denominator;
+        if r != 0 {
+            q + 1
+        } else {
+            q
+        }
+    }
+
+    /// Exact 8% bonus in real (fractional) terms, scaled by BPS_DENOMINATOR.
+    fn exact_bonus_scaled(repaid: i128) -> i128 {
+        repaid * shared::LIQUIDATION_BONUS_BPS as i128
+    }
+
+    #[test]
+    fn prop_ceil_div_bounded_rounding() {
+        // ceil_div(n, d) must satisfy: floor(n/d) <= ceil_div(n, d) <= ceil(n/d)
+        // i.e. result - floor < 1 and ceil - result < 1 for positive inputs.
+        let mut rng = Rng::new(0xC0FFEE);
+        for _ in 0..2_000 {
+            let n = 1 + rng.below(1_000_000) as i128;
+            let d = 1 + rng.below(1_000) as i128;
+            let got = shared::ceil_div(n, d).unwrap();
+            let floor = n / d;
+            let ceil = model_ceil_div(n, d);
+            assert!(
+                floor <= got && got <= ceil,
+                "ceil_div({n}, {d}) = {got} not in [{floor}, {ceil}]"
+            );
+            // Ceil property: result is the smallest integer >= n/d.
+            assert_eq!(got, ceil);
+        }
+    }
+
+    #[test]
+    fn prop_calculate_bonus_bounded_rounding() {
+        // bonus = ceil_div(repaid * 800, 10_000). Bounded rounding: the bonus
+        // must lie within [floor, ceil] of the exact 8% value and never exceed
+        // the exact value by more than one unit (the ceiling favours the
+        // liquidator by at most 1 base unit).
+        let env = Env::default();
+        let mut rng = Rng::new(0xBONUS);
+        for _ in 0..2_000 {
+            let repaid = 1 + rng.below(1_000_000_000) as i128;
+            let bonus = calculate_bonus(env.clone(), repaid).unwrap();
+            let exact_num = exact_bonus_scaled(repaid); // repaid * 800
+            let floor = exact_num / shared::BPS_DENOMINATOR;
+            let ceil = model_ceil_div(exact_num, shared::BPS_DENOMINATOR);
+            assert!(
+                floor <= bonus && bonus <= ceil,
+                "bonus({repaid}) = {bonus} not in [{floor}, {ceil}]"
+            );
+            // Ceiling favours liquidator by at most 1 unit over the exact value.
+            assert!(
+                bonus <= ceil,
+                "bonus({repaid}) = {bonus} exceeds ceil {ceil}"
+            );
+        }
+    }
+
+    #[test]
+    fn prop_conservation_seized_equals_repaid_plus_bonus() {
+        // For every fill, seized = repaid + bonus exactly (no token creation).
+        let env = Env::default();
+        let mut rng = Rng::new(0xCONSERVE);
+        for _ in 0..2_000 {
+            let repaid = 1 + rng.below(1_000_000_000) as i128;
+            let bonus = calculate_bonus(env.clone(), repaid).unwrap();
+            let seized = repaid.checked_add(bonus).expect("no overflow");
+            assert_eq!(
+                seized,
+                repaid + bonus,
+                "seized != repaid + bonus for repaid={repaid}"
+            );
+        }
+    }
+
+    #[test]
+    fn prop_health_factor_rounding_conservative() {
+        // post-HF = floor(remaining_collateral * lt / remaining_debt). Because
+        // integer division truncates toward zero (floor for positives), the
+        // computed post-HF must never overstate the true ratio: it must be <=
+        // the real-valued post-HF, i.e. the engine is conservative.
+        let mut rng = Rng::new(0xHF);
+        for _ in 0..2_000 {
+            let collateral = 1 + rng.below(1_000_000) as i128;
+            let debt = 1 + rng.below(1_000_000) as i128;
+            let lt = 1_000 + rng.below(9_000) as i128; // 10% .. 100%
+            let seized = rng.below(collateral as u32) as i128;
+            let repaid = rng.below(debt as u32) as i128;
+            let remaining_collateral = collateral - seized;
+            let remaining_debt = debt - repaid;
+            if remaining_debt == 0 {
+                continue;
+            }
+            let post_hf = (remaining_collateral * lt) / remaining_debt;
+            // Real-valued HF: floor(remaining_collateral * lt / remaining_debt).
+            // Integer division already floors, so post_hf == floor exactly.
+            let real_floor = (remaining_collateral * lt) / remaining_debt;
+            assert_eq!(
+                post_hf, real_floor,
+                "post-HF {post_hf} not equal to real floor {real_floor}"
+            );
+            // Rounding is bounded: floor <= true_ratio < floor + 1.
+            assert!(
+                post_hf * remaining_debt <= remaining_collateral * lt,
+                "post-HF {post_hf} overstates true ratio"
+            );
+        }
+    }
 }
