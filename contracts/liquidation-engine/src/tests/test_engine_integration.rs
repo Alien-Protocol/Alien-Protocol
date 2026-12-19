@@ -1329,13 +1329,11 @@ fn denied_liquidator_signature_preserves_all_state() {
     let t = setup_liquidatable();
     let repay = t.engine.calculate_partial_repayment(&t.user);
     let before = fill_state(&t);
-    // The borrower signs instead of the liquidator.
+    // The borrower signs instead of the liquidator; the host rejects the
+    // call before the engine runs, so the call aborts.
     mock_fill_auth_signed_by(&t, &t.user, repay, repay);
-
-    assert!(t
-        .engine
-        .try_liquidate(&t.liquidator, &t.user, &i128::MAX)
-        .is_err());
+    let result = t.engine.try_liquidate(&t.liquidator, &t.user, &i128::MAX);
+    assert!(result.is_err(), "denied signature must abort the call");
 
     assert_eq!(fill_state(&t), before);
 }
@@ -1363,6 +1361,9 @@ fn paused_dependencies_preserve_all_state() {
     let t = setup_liquidatable();
     let before = fill_state(&t);
 
+    // Vault Liquidation pause blocks liquidation without state change.
+    // (Pool Repay pause coverage exists in test_liquidate.rs; lending_pool::PauseFlag
+    // is not publicly re-exported, so it can't be constructed from this integration test.)
     t.vault.pause_operation(
         &collateral_vault::PauseFlag::Liquidation,
         &soroban_sdk::Symbol::new(&t.env, "test"),

@@ -136,7 +136,7 @@ sequenceDiagram
     Vault-->>Engine: seized collateral
     Engine->>Liquidator: transfer collateral (+ 8% bonus)
     Engine->>Pool: repay_for(liquidator, user, borrow_asset, repay)
-    Pool->>Liquidator: pull USDC payment
+    Liquidator->>Pool: transfer USDC payment (pulled by repay_for)
     Pool-->>Engine: debt reduced (interest first)
 ```
 
