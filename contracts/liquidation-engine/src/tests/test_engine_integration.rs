@@ -1226,3 +1226,152 @@ fn exhausted_lot_keeps_unpaid_debt_visible() {
         AuctionStatus::Exhausted
     );
 }
+
+/// Sets an explicit authorization tree for `engine.liquidate` with only the
+/// liquidator as signer. Every nested invocation is spelled out, so a missing
+/// or differently-scoped authorization fails instead of being mocked away.
+fn mock_fill_auth(t: &TestSetup, repay: i128, transfer_amount: i128) {
+    mock_fill_auth_signed_by(t, &t.liquidator, repay, transfer_amount)
+}
+
+/// Same tree, but signed by `signer`, to exercise a denied signature.
+fn mock_fill_auth_signed_by(t: &TestSetup, signer: &Address, repay: i128, transfer_amount: i128) {
+    use soroban_sdk::{
+        testutils::{MockAuth, MockAuthInvoke},
+        IntoVal,
+    };
+    let env = &t.env;
+    let asset = t.pool.get_borrow_asset().unwrap();
+    env.mock_auths(&[MockAuth {
+        address: signer,
+        invoke: &MockAuthInvoke {
+            contract: &t.engine.address,
+            fn_name: "liquidate",
+            args: (t.liquidator.clone(), t.user.clone(), i128::MAX).into_val(env),
+            sub_invokes: &[MockAuthInvoke {
+                contract: &t.pool.address,
+                fn_name: "repay_for",
+                args: (t.liquidator.clone(), t.user.clone(), asset.clone(), repay).into_val(env),
+                sub_invokes: &[MockAuthInvoke {
+                    contract: &asset,
+                    fn_name: "transfer",
+                    args: (
+                        t.liquidator.clone(),
+                        t.pool.address.clone(),
+                        transfer_amount,
+                    )
+                        .into_val(env),
+                    sub_invokes: &[],
+                }],
+            }],
+        },
+    }]);
+}
+
+/// Balances, debt and collateral position that a failed fill must not change.
+fn fill_state(t: &TestSetup) -> (i128, i128, i128, i128, i128) {
+    (
+        t.collateral_client.balance(&t.vault.address),
+        t.vault.get_position_balance(&t.user, &t.collateral_token),
+        t.pool.get_user_debt(&t.user),
+        t.borrow_client.balance(&t.liquidator),
+        t.collateral_client.balance(&t.liquidator),
+    )
+}
+
+fn setup_liquidatable() -> TestSetup {
+    let t = setup();
+    t.collateral_admin.mint(&t.user, &COLLATERAL_DEPOSIT);
+    t.vault
+        .deposit(&t.user, &t.collateral_token, &COLLATERAL_DEPOSIT);
+    t.pool.borrow(&t.user, &t.borrow_token, &BORROW_AMOUNT);
+    t.oracle
+        .set_price(&t.admin, &t.collateral_token, &6_000_000, &1_000);
+    assert!(t.engine.is_liquidatable(&t.user));
+    t
+}
+
+#[test]
+fn authorized_fill_moves_only_the_scoped_amounts() {
+    let t = setup_liquidatable();
+    let repay = t.engine.calculate_partial_repayment(&t.user);
+    let before = fill_state(&t);
+
+    mock_fill_auth(&t, repay, repay);
+    let result = t.engine.liquidate(&t.liquidator, &t.user, &i128::MAX);
+
+    let after = fill_state(&t);
+    let vault_collateral_out = before.0 - after.0;
+    let liquidator_collateral_in = after.4 - before.4;
+
+    assert_eq!(result.repaid, repay, "repaid");
+    assert_eq!(
+        result.seized,
+        repay + result.bonus,
+        "seized value = repay + bonus"
+    );
+    assert_eq!(
+        vault_collateral_out, liquidator_collateral_in,
+        "vault out == liquidator received"
+    );
+    assert_eq!(
+        after.1,
+        before.1 - vault_collateral_out,
+        "user position out"
+    );
+    assert_eq!(before.2 - after.2, result.repaid, "debt repaid");
+    assert_eq!(before.3 - after.3, result.repaid, "liquidator paid");
+    assert!(vault_collateral_out > 0, "collateral must move");
+}
+
+#[test]
+fn denied_liquidator_signature_preserves_all_state() {
+    let t = setup_liquidatable();
+    let repay = t.engine.calculate_partial_repayment(&t.user);
+    let before = fill_state(&t);
+    // The borrower signs instead of the liquidator.
+    mock_fill_auth_signed_by(&t, &t.user, repay, repay);
+
+    assert!(t
+        .engine
+        .try_liquidate(&t.liquidator, &t.user, &i128::MAX)
+        .is_err());
+
+    assert_eq!(fill_state(&t), before);
+}
+
+#[test]
+fn late_repay_failure_rolls_back_seizure_and_transfer() {
+    let t = setup_liquidatable();
+    let repay = t.engine.calculate_partial_repayment(&t.user);
+    let before = fill_state(&t);
+
+    // The transfer is authorized for one unit more than the pool pulls, so the
+    // failure happens after the collateral was seized and paid to the liquidator.
+    mock_fill_auth(&t, repay, repay + 1);
+
+    assert!(t
+        .engine
+        .try_liquidate(&t.liquidator, &t.user, &i128::MAX)
+        .is_err());
+
+    assert_eq!(fill_state(&t), before);
+}
+
+#[test]
+fn paused_dependencies_preserve_all_state() {
+    let t = setup_liquidatable();
+    let before = fill_state(&t);
+
+    t.vault.pause_operation(
+        &collateral_vault::PauseFlag::Liquidation,
+        &soroban_sdk::Symbol::new(&t.env, "test"),
+    );
+    assert_eq!(
+        t.engine.try_liquidate(&t.liquidator, &t.user, &i128::MAX),
+        Err(Ok(EngineError::VaultPaused))
+    );
+    assert_eq!(fill_state(&t), before);
+    t.vault
+        .unpause_operation(&collateral_vault::PauseFlag::Liquidation);
+}
