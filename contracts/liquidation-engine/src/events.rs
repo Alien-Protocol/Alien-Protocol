@@ -24,6 +24,18 @@ pub struct Liquidated {
 
 #[contractevent]
 #[derive(Clone, Debug, PartialEq)]
+pub struct DirectPurched {
+    #[topic]
+    pub user: Address,
+    #[topic]
+    pub buyer: Address,
+    pub paid: i128,
+    pub collateral: i128,
+    pub deadline: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AdminChanged {
     pub old_admin: Address,
     pub new_admin: Address,

@@ -18,4 +18,8 @@ pub enum EngineError {
     /// The lending pool has `PauseFlag::Repay` set.
     PoolPaused = 11,
     RiskUnavailable = 12,
+    /// The deadline of a direct purchase has passed.
+    Expired = 13,
+    /// The settled basket fell short of the buyer's minimum.
+    BasketChanged = 14,
 }

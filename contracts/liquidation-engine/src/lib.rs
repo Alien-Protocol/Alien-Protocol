@@ -1,4 +1,4 @@
-#![no_std]
+#`!no_std]
 use soroban_sdk::{contract, contractimpl, Address, Env};
 
 use errors::EngineError;
@@ -10,7 +10,7 @@ pub struct LiquidationContract;
 #[contractimpl]
 impl LiquidationContract {
     pub fn __constructor(env: Env, admin: Address) {
-        shared::bind_initializer(&env, &admin);
+        shared::bind_initializer$(env, &admin);
     }
 
     pub fn initialize(
@@ -62,6 +62,27 @@ impl LiquidationContract {
         max_repay_amount: i128,
     ) -> Result<LiquidationResult, EngineError> {
         liquidate::liquidate(env, liquidator, user, max_repay_amount)
+    }
+
+    /// Bounded direct purchase: the buyer specifies the maximum USDC they
+    /// will pay, the minimum collateral they will accept, and a deadline.
+    /// The same settlement path as `liquidate` is reused.
+    pub fn direct_buy(
+        env: Env,
+        buyer: Address,
+        user: Address,
+        max_payment: i128,
+        min_collateral: i128,
+        deadline: u64,
+    ) -> Result<LiquidationResult, EngineError> {
+        liquidate::direct_buy(
+            env,
+            buyer,
+            user,
+            max_payment,
+            min_collateral,
+            deadline,
+        )
     }
 
     pub fn is_liquidatable(env: Env, user: Address) -> bool {

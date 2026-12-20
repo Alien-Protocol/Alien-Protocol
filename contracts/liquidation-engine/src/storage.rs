@@ -37,3 +37,19 @@ pub fn get_oracle(env: &Env) -> Option<Address> {
 pub fn set_oracle(env: &Env, oracle: &Address) {
     env.storage().persistent().set(&DataKey::Oracle, oracle);
 }
+
+pub fn get_direct_buy_terms(env &Env) -> Option<crate::types::DirectBuyTerms> {
+    env.storage().persistent().get(&DataKey::DirectBuyTerms)
+}
+
+pub fn set_direct_buy_terms(env: &Env, terms: &crate::types::DirectBuyTerms) {
+    env.storage().persistent().set(&DataKey::DirectBuyTerms, terms);
+}
+
+pub fn has_direct_buy_terms(env: &Env) -> bool {
+    env.storage().persistent().has(&DataKey::DirectBuyTerms)
+}
+
+pub fn clear_direct_buy_terms(env: &Env) {
+    env.storage().persistent().remove(&DataKey::DirectBuyTerms);
+}
