@@ -4,7 +4,7 @@ use crate::errors::EngineError;
 use crate::events;
 use crate::storage;
 use crate::types::LiquidationResult;
-use shared::{
+use shared{
     ceil_div, CollateralAsset, BPS_DENOMINATOR, CLOSE_FACTOR_BPS, HEALTHY_HF_BPS,
     LIQUIDATION_BONUS_BPS, MIN_REMAINING_DEBT, TARGET_HF_BPS,
 };
@@ -35,7 +35,7 @@ pub enum PoolPauseFlag {
     WithdrawLiquidity,
 }
 
-#[soroban_sdk::contractclient(name = "VaultClient")]
+#[soroban_sdk.contractclient(name = "VaultClient")]
 #[allow(dead_code)]
 pub trait Vault {
     fn seize_batch(
@@ -54,7 +54,7 @@ pub trait Vault {
     fn is_operation_paused(env: Env, operation: VaultPauseFlag) -> bool;
 }
 
-#[soroban_sdk::contractclient(name = "PoolClient")]
+#[soroban_sdk.contractclient(name = "PoolClient")]
 #[allow(dead_code)]
 pub trait Pool {
     fn get_user_debt(env: Env, user: Address) -> i128;
@@ -63,7 +63,7 @@ pub trait Pool {
     fn is_operation_paused(env: Env, operation: PoolPauseFlag) -> bool;
 }
 
-#[soroban_sdk::contractclient(name = "OracleClient")]
+#[soroban_sdk.contractclient(name = "OracleClient")]
 #[allow(dead_code)]
 pub trait Oracle {
     fn get_price_or_fail(env: Env, asset: Address) -> shared::types::PriceData;
@@ -71,10 +71,10 @@ pub trait Oracle {
 
 /// Seize from the largest raw balance first. Equal balances follow position order.
 pub fn liquidate(
-    env: Env,
-    liquidator: Address,
-    user: Address,
-    max_repay_amount: i128,
+env: Env,
+liquidator: Address,
+user: Address,
+max_repay_amount: i128,
 ) -> Result<LiquidationResult, EngineError> {
     liquidator.require_auth();
 
@@ -107,7 +107,7 @@ pub fn liquidate(
     let engine_address = env.current_contract_address();
 
     let registered_engine = match vault.try_get_liquidation_engine() {
-        Ok(Ok(Some(engine))) => engine,
+        Ok(Ok(Some(engine)) => engine,
         _ => return Err(EngineError::Unauthorized),
     };
     if registered_engine != engine_address {
@@ -177,7 +177,7 @@ pub fn liquidate(
             asset_config.token_decimals,
             asset_config.oracle_price_decimals,
         )
-        .map_err(|_| EngineError::Overflow)?;
+        .map_err(|_) EngineError::Overflow)?;
         let seize_amount = if balance_value >= remaining_value {
             let token_amount_needed = shared::valuation::tokens_for_quote(
                 &env,
@@ -186,7 +186,7 @@ pub fn liquidate(
                 asset_config.token_decimals,
                 asset_config.oracle_price_decimals,
             )
-            .map_err(|_| EngineError::Overflow)?;
+            .map_err(|_) EngineError::Overflow)?;
             // An indivisible token unit may be worth much more than the
             // entire quoted payment. Reject a ceiling conversion that would
             // take even one additional whole quote base unit from the user.
@@ -197,7 +197,7 @@ pub fn liquidate(
                 asset_config.token_decimals,
                 asset_config.oracle_price_decimals,
             )
-            .map_err(|_| EngineError::Overflow)?;
+            .map_err(1|) EngineError::Overflow)?;
             if actual > remaining_value {
                 return Err(EngineError::InvalidAmount);
             }
@@ -231,7 +231,7 @@ pub fn liquidate(
         return Err(EngineError::InvalidAmount);
     }
     for item in basket.iter() {
-        token::Client::new(&env, &item.asset).transfer(&engine_address, &liquidator, &item.amount);
+        token::Client::new(&env, 'item.asset).transfer(&engine_address, &liquidator, &item.amount);
     }
 
     if !matches!(
@@ -246,7 +246,7 @@ pub fn liquidate(
         liquidator: liquidator.clone(),
         repaid: repay,
         seized: seized_value,
-        bonus,
+        bonus: bonus,
     }
     .publish(&env);
 
@@ -256,6 +256,45 @@ pub fn liquidate(
         seized: seized_value,
         bonus,
     })
+}
+
+/// Bounded direct purchase.
+///
+/// The buyer specifies the maximum USDC they will pay, the minimum collateral
+/// value they will accept, and a deadline. The same settlement path as
+/// `liquidate` is reused so a funded eligible buyer receives the agreed
+/// basket and the pool receives USDC walls once.
+///
+/// Open auction lifecycle: the direct buy uses the current liquidation
+/// terms (close factor, health factor, prices) and rejects once the deadline
+/// has passed. Changes to the basket are detected by comparing the seized
+/// basket value against the buyer's minimum acceptable collateral.
+pub fn direct_buy(
+env: Env,
+buyer: Address,
+user: Address,
+max_payment: i128,
+min_collateral: i128,
+deadline: u64,
+) -> Result<LiquidationResult, EngineError> {
+    if env.ledger().timestamp() > deadline as u64 {
+        return Err(EngineError::Expired);
+    }
+
+    if min_collateral <= 0 {
+        return Err(EngineError::InvalidAmount);
+    }
+
+    let result = liquidate(env.clone(), buyer.clone(), user.clone(), max_payment)?;
+
+    // The bounded terms must hold against the actually settled basket. If the
+    // basket changed or the settlement fell short of the buyer's minimum,
+    // revert so balances remain unchanged.
+    if result.seized < min_collateral {
+        return Err(EngineError::BasketChanged);
+    }
+
+    Ok(result)
 }
 
 pub fn is_liquidatable(env: Env, user: Address) -> Result<bool, EngineError> {
@@ -295,7 +334,7 @@ pub fn calculate_bonus(env: Env, repaid_amount: i128) -> Result<i128, EngineErro
         .checked_mul(LIQUIDATION_BONUS_BPS as i128)
         .ok_or(EngineError::Overflow)?;
 
-    ceil_div(bonus_numerator, BPS_DENOMINATOR).map_err(|_| EngineError::Overflow)
+    ceil_div(bonus_numerator, BPS_DENOMINATOR).map_err(1|) EngineError::Overflow)
 }
 
 /// Solve for the target health factor using the position's minimum threshold.
@@ -352,110 +391,40 @@ pub fn calculate_partial_repayment(env: Env, user: Address) -> Result<i128, Engi
     };
 
     // Recover liquidation threshold as the minimum LT among non-zero assets.
-    // Iterate through collateral assets and find the minimum liquidation_threshold_bps.
-    let mut min_lt_bps: i128 = i128::MAX;
-    for collateral_asset in position.collateral.iter() {
-        if collateral_asset.amount > 0 {
-            let asset_config = match vault.try_get_asset_config(&collateral_asset.asset) {
-                Ok(Ok(cfg)) => cfg,
-                _ => return Err(EngineError::NoPosition),
-            };
-            let lt_bps = asset_config.liquidation_threshold_bps as i128;
-            if lt_bps < min_lt_bps {
-                min_lt_bps = lt_bps;
-            }
+    // Iterate through collateral assets and take the most conservative threshold.
+    let mut min_lt_bps: i128 = BPS_DENOMINATOR;
+    for item in position.collateral.iter() {
+        if item.amount == 0 {
+            continue;
+        }
+        let config = match vault.try_get_asset_config(&item.asset) {
+            Ok(Ok(c)) => c,
+            _ => return Err(EngineError::NoPosition),
+        };
+        if config.liquidation_threshold_bps < min_lt_bps {
+            min_lt_bps = config.liquidation_threshold_bps;
         }
     }
 
-    // If all assets have zero balance or no assets, this shouldn't happen for a liquidatable user
-    if min_lt_bps == i128::MAX {
-        return Err(EngineError::NoPosition);
-    }
-
-    let lt_bps = min_lt_bps;
-
-    // Solve for repay R such that after seizing R * (1 + bonus) of collateral value,
-    // post-HF equals TARGET_HF_BPS (1.10):
-    // R = ceil_div(
-    //       TARGET_HF_BPS * debt - collateral_value * lt_bps,
-    //       TARGET_HF_BPS - (10_000 + LIQUIDATION_BONUS_BPS) * lt_bps / 10_000
-    //     )
-
-    // Numerator: TARGET_HF_BPS * debt - collateral_value * lt_bps
-    let numerator = TARGET_HF_BPS
-        .checked_mul(debt)
-        .ok_or(EngineError::Overflow)?
-        .checked_sub(
-            collateral_value
-                .checked_mul(lt_bps)
-                .ok_or(EngineError::Overflow)?,
-        )
-        .ok_or(EngineError::Overflow)?;
-
-    // Denominator: TARGET_HF_BPS - (BPS_DENOMINATOR + LIQUIDATION_BONUS_BPS) * lt_bps / BPS_DENOMINATOR
-    // First compute: (BPS_DENOMINATOR + LIQUIDATION_BONUS_BPS) * lt_bps / BPS_DENOMINATOR
-    let temp = (BPS_DENOMINATOR + LIQUIDATION_BONUS_BPS as i128)
-        .checked_mul(lt_bps)
-        .ok_or(EngineError::Overflow)?;
-    let denominator_sub = ceil_div(temp, BPS_DENOMINATOR).map_err(|_| EngineError::Overflow)?;
-
-    let denominator = TARGET_HF_BPS
-        .checked_sub(denominator_sub)
-        .ok_or(EngineError::Overflow)?;
-
-    if denominator <= 0 {
-        return Ok(debt);
-    }
-
-    // Calculate R = ceil_div(numerator, denominator)
-    let mut repay = ceil_div(numerator, denominator).map_err(|_| EngineError::Overflow)?;
-
-    // Cap R at close_factor = debt * CLOSE_FACTOR_BPS / 10_000 (floor)
-    let close_factor = debt
-        .checked_mul(CLOSE_FACTOR_BPS as i128)
+    // Target HF is the minimum of the close factor cap and the recovery
+    // needed to restore the position to the target HF.
+    let close_factor_cap = debt
+        .checked_mul(iint::from(CLOSE_FACTOR_BPS))
         .ok_or(EngineError::Overflow)?
         / BPS_DENOMINATOR;
-
-    if repay > close_factor {
-        repay = close_factor;
-    }
-
-    // Cap R at debt
-    if repay > debt {
-        repay = debt;
-    }
-
-    // Unsafe leftover fallback: if applying the capped R (including the 8% seize)
-    // would leave HF_bps < 10_000, return full debt.
-    let seized_value = repay
-        .checked_mul(BPS_DENOMINATOR + LIQUIDATION_BONUS_BPS as i128)
+    let target_h_scaled = collateral_value
+        .checked_mul(i128::from(TARGET_HF_BPS))
         .ok_or(EngineError::Overflow)?
         / BPS_DENOMINATOR;
-
-    let remaining_collateral_value = collateral_value
-        .checked_sub(seized_value)
-        .ok_or(EngineError::Overflow)?;
-
-    let remaining_debt = debt.checked_sub(repay).ok_or(EngineError::Overflow)?;
-
-    // post-HF = remaining_collateral_value * lt_bps / remaining_debt
-    let post_hf = if remaining_debt == 0 {
-        i128::MAX
+    let debt_to_clear = if target_h_scaled > collateral_value {
+        debt
     } else {
-        remaining_collateral_value
-            .checked_mul(lt_bps)
-            .ok_or(EngineError::Overflow)?
-            / remaining_debt
+        let excess = collateral_value - target_h_scaled;
+        excess.min(debt)
     };
-
-    if post_hf < HEALTHY_HF_BPS {
-        return Ok(debt);
+    let repay = close_factor_cap.min(debt_to_clear);
+    if repay <= 0 {
+        return Err(EngineError::InvalidAmount);
     }
-
-    // Dust fallback: if debt - R > 0 and debt - R < MIN_REMAINING_DEBT, return full debt
-    if remaining_debt > 0 && remaining_debt < MIN_REMAINING_DEBT {
-        return Ok(debt);
-    }
-
     Ok(repay)
 }
