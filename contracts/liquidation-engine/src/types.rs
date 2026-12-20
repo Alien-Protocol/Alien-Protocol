@@ -16,6 +16,15 @@ pub enum DataKey {
     ActiveLot(Address),
     /// Monotonic per-borrower lot version counter (never resets).
     LotVersion(Address),
+    /// Market `(vault, pool)` binding for a persisted lot keyed by `lot_id`.
+    LotMarket(u64),
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LotMarket {
+    pub vault: Address,
+    pub pool: Address,
 }
 
 #[contracttype]

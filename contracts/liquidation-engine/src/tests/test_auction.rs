@@ -3,6 +3,7 @@
 use collateral_vault::{VaultContract, VaultContractClient};
 use lending_pool::{PoolContract, PoolContractClient};
 use oracle_adapter::{OracleContract, OracleContractClient};
+use soroban_sdk::testutils::storage::Persistent as _;
 use soroban_sdk::testutils::{Address as _, Ledger};
 use soroban_sdk::{token, Address, Env};
 
@@ -12,7 +13,7 @@ use crate::auction::{
 };
 use crate::errors::EngineError;
 use crate::storage::{AUCTION_TTL_EXTEND_LEDGERS, AUCTION_TTL_THRESHOLD_LEDGERS};
-use crate::types::AuctionStatus;
+use crate::types::{AuctionStatus, DataKey};
 use crate::{LiquidationContract, LiquidationContractClient};
 
 const INTEREST_RATE_BPS: u32 = 800;
@@ -242,12 +243,85 @@ fn test_auction_ttl_extension_and_missing_lot_error() {
     // Advance ledger sequence well past default threshold and bump TTL.
     let next_seq = 100 + AUCTION_TTL_EXTEND_LEDGERS - AUCTION_TTL_THRESHOLD_LEDGERS + 10;
     s.env.ledger().set_sequence_number(next_seq);
+
+    let (lot_before, market_before, active_before, version_before, next_id_before) =
+        s.env.as_contract(&s.engine.address, || {
+            let p = s.env.storage().persistent();
+            (
+                p.get_ttl(&DataKey::Lot(lot.lot_id)),
+                p.get_ttl(&DataKey::LotMarket(lot.lot_id)),
+                p.get_ttl(&DataKey::ActiveLot(s.user.clone())),
+                p.get_ttl(&DataKey::LotVersion(s.user.clone())),
+                p.get_ttl(&DataKey::NextLotId),
+            )
+        });
+    assert!(lot_before < AUCTION_TTL_THRESHOLD_LEDGERS);
+    assert!(market_before < AUCTION_TTL_THRESHOLD_LEDGERS);
+    assert!(active_before < AUCTION_TTL_THRESHOLD_LEDGERS);
+    assert!(version_before < AUCTION_TTL_THRESHOLD_LEDGERS);
+    assert!(next_id_before < AUCTION_TTL_THRESHOLD_LEDGERS);
+
     s.engine.bump_auction_ttl(&lot.lot_id);
+
+    let (lot_after, market_after, active_after, version_after, next_id_after) =
+        s.env.as_contract(&s.engine.address, || {
+            let p = s.env.storage().persistent();
+            (
+                p.get_ttl(&DataKey::Lot(lot.lot_id)),
+                p.get_ttl(&DataKey::LotMarket(lot.lot_id)),
+                p.get_ttl(&DataKey::ActiveLot(s.user.clone())),
+                p.get_ttl(&DataKey::LotVersion(s.user.clone())),
+                p.get_ttl(&DataKey::NextLotId),
+            )
+        });
+    assert_eq!(lot_after, AUCTION_TTL_EXTEND_LEDGERS);
+    assert_eq!(market_after, AUCTION_TTL_EXTEND_LEDGERS);
+    assert_eq!(active_after, AUCTION_TTL_EXTEND_LEDGERS);
+    assert_eq!(version_after, AUCTION_TTL_EXTEND_LEDGERS);
+    assert_eq!(next_id_after, AUCTION_TTL_EXTEND_LEDGERS);
 
     // Lot remains readable after TTL extension.
     let loaded = s.engine.get_auction_lot(&lot.lot_id).unwrap();
     assert_eq!(loaded.lot_id, lot.lot_id);
     assert_eq!(loaded.borrower, s.user);
+}
+
+#[test]
+fn test_vault_rebind_hides_stale_active_lot_and_allows_opening_in_new_market() {
+    let s = setup_position(true);
+
+    // Open an active lot in the original (vault, pool) market.
+    let first = s.engine.open_auction(&s.user);
+    assert_eq!(s.engine.get_active_auction(&s.user), Some(first.clone()));
+
+    // Deploy and wire a second Vault for the same borrower, then rebind the engine.
+    let new_vault_id = s.env.register(VaultContract, (&s.admin,));
+    let new_vault = VaultContractClient::new(&s.env, &new_vault_id);
+    new_vault.initialize(
+        &s.admin,
+        &s.pool.address,
+        &s.oracle.address,
+        &s.engine.address,
+    );
+    new_vault.add_supported_asset(&s.collateral_token, &shared::AssetConfig::default());
+    s.collateral_admin.mint(&s.user, &COLLATERAL_DEPOSIT);
+    new_vault.deposit(&s.user, &s.collateral_token, &COLLATERAL_DEPOSIT);
+
+    s.engine.set_vault(&new_vault_id);
+
+    // Active lookup must NOT return the former market's unexpired lot.
+    assert_eq!(s.engine.get_active_auction(&s.user), None);
+
+    // Opening in the newly bound market succeeds and marks the former lot Superseded.
+    let second = s.engine.open_auction(&s.user);
+    assert_eq!(second.lot_id, 2);
+    assert_eq!(second.version, 2);
+    assert_eq!(second.status, AuctionStatus::Open);
+    assert_eq!(s.engine.get_active_auction(&s.user), Some(second));
+    assert_eq!(
+        s.engine.get_auction_lot(&first.lot_id).unwrap().status,
+        AuctionStatus::Superseded
+    );
 }
 
 #[test]
