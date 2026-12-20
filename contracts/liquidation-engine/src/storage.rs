@@ -1,7 +1,7 @@
 use soroban_sdk::{Address, Env};
 
 use crate::errors::EngineError;
-use crate::types::{AuctionLot, DataKey};
+use crate::types::{AuctionLot, DataKey, LotMarket};
 
 /// Minimum remaining TTL (~1 day at 5 s/ledger) before bumping auction storage.
 pub const AUCTION_TTL_THRESHOLD_LEDGERS: u32 = 17_280;
@@ -82,6 +82,16 @@ pub fn get_lot(env: &Env, lot_id: u64) -> Option<AuctionLot> {
     env.storage().persistent().get(&DataKey::Lot(lot_id))
 }
 
+pub fn set_lot_market(env: &Env, lot_id: u64, market: &LotMarket) {
+    let key = DataKey::LotMarket(lot_id);
+    env.storage().persistent().set(&key, market);
+    bump_persistent(env, &key);
+}
+
+pub fn get_lot_market(env: &Env, lot_id: u64) -> Option<LotMarket> {
+    env.storage().persistent().get(&DataKey::LotMarket(lot_id))
+}
+
 pub fn set_active_lot(env: &Env, borrower: &Address, lot_id: u64) {
     let key = DataKey::ActiveLot(borrower.clone());
     env.storage().persistent().set(&key, &lot_id);
@@ -100,11 +110,16 @@ pub fn remove_active_lot(env: &Env, borrower: &Address) {
         .remove(&DataKey::ActiveLot(borrower.clone()));
 }
 
-/// Extends persistent TTL for a lot record and its borrower pointers if present.
+/// Extends persistent TTL for a lot record, its market binding, borrower pointers,
+/// and the shared lot ID allocator if present.
 pub fn extend_lot_ttl(env: &Env, lot_id: u64, borrower: &Address) {
     let lot_key = DataKey::Lot(lot_id);
     if env.storage().persistent().has(&lot_key) {
         bump_persistent(env, &lot_key);
+    }
+    let market_key = DataKey::LotMarket(lot_id);
+    if env.storage().persistent().has(&market_key) {
+        bump_persistent(env, &market_key);
     }
     let active_key = DataKey::ActiveLot(borrower.clone());
     if env.storage().persistent().has(&active_key) {
@@ -113,5 +128,9 @@ pub fn extend_lot_ttl(env: &Env, lot_id: u64, borrower: &Address) {
     let version_key = DataKey::LotVersion(borrower.clone());
     if env.storage().persistent().has(&version_key) {
         bump_persistent(env, &version_key);
+    }
+    let next_id_key = DataKey::NextLotId;
+    if env.storage().persistent().has(&next_id_key) {
+        bump_persistent(env, &next_id_key);
     }
 }

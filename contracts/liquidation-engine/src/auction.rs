@@ -7,7 +7,7 @@ use crate::liquidate::{
     self, OracleClient, PoolClient, PoolPauseFlag, VaultClient, VaultPauseFlag,
 };
 use crate::storage;
-use crate::types::{AuctionFillQuote, AuctionLot, AuctionParams, AuctionStatus};
+use crate::types::{AuctionFillQuote, AuctionLot, AuctionParams, AuctionStatus, LotMarket};
 
 /// Default Dutch auction duration (1 hour), matching the default oracle freshness window.
 pub const DEFAULT_AUCTION_DURATION_SECS: u64 = 3_600;
@@ -115,25 +115,39 @@ pub fn open_auction(env: Env, user: Address) -> Result<AuctionLot, EngineError> 
     }
 
     let now = env.ledger().timestamp();
+    let current_market = LotMarket {
+        vault: vault_addr.clone(),
+        pool: pool_addr.clone(),
+    };
 
-    // Prevent duplicate active lots for the same borrower. If a previous lot
-    // has already reached expiry, transition it to `Expired` before opening a
+    // Prevent duplicate active lots for the same borrower within the same
+    // `(vault, pool)` market. If a previous lot has expired or belongs to a
+    // former market after a Vault/Pool rebind, transition it before opening a
     // fresh lot with a new `lot_id` and incremented `lot_version`.
     if let Some(active_id) = storage::get_active_lot_id(&env, &user) {
         if let Some(mut existing) = storage::get_lot(&env, active_id) {
             if existing.status == AuctionStatus::Open {
-                if now < existing.expires_at {
+                let same_market = storage::get_lot_market(&env, active_id)
+                    .map(|m| m == current_market)
+                    .unwrap_or(false);
+                if same_market && now < existing.expires_at {
                     return Err(EngineError::AuctionAlreadyOpen);
                 }
-                existing.status = AuctionStatus::Expired;
-                storage::set_lot(&env, &existing);
-                storage::remove_active_lot(&env, &user);
-                events::AuctionExpired {
-                    borrower: user.clone(),
-                    lot_id: existing.lot_id,
-                    version: existing.version,
+                if now >= existing.expires_at {
+                    existing.status = AuctionStatus::Expired;
+                    storage::set_lot(&env, &existing);
+                    storage::remove_active_lot(&env, &user);
+                    events::AuctionExpired {
+                        borrower: user.clone(),
+                        lot_id: existing.lot_id,
+                        version: existing.version,
+                    }
+                    .publish(&env);
+                } else {
+                    existing.status = AuctionStatus::Superseded;
+                    storage::set_lot(&env, &existing);
+                    storage::remove_active_lot(&env, &user);
                 }
-                .publish(&env);
             } else {
                 storage::remove_active_lot(&env, &user);
             }
@@ -187,6 +201,7 @@ pub fn open_auction(env: Env, user: Address) -> Result<AuctionLot, EngineError> 
     };
 
     storage::set_lot(&env, &lot);
+    storage::set_lot_market(&env, lot_id, &current_market);
     storage::set_active_lot(&env, &user, lot_id);
 
     events::AuctionOpened {
@@ -210,9 +225,16 @@ pub fn get_auction_lot(env: Env, lot_id: u64) -> Option<AuctionLot> {
     Some(lot)
 }
 
-/// Returns the borrower's currently active (open and un-expired) auction lot, if any.
+/// Returns the borrower's currently active (open and un-expired) auction lot
+/// for the currently bound `(vault, pool)` market, if any.
 pub fn get_active_auction(env: Env, user: Address) -> Option<AuctionLot> {
+    let vault_addr = storage::get_vault(&env)?;
+    let pool_addr = storage::get_pool(&env)?;
     let lot_id = storage::get_active_lot_id(&env, &user)?;
+    let lot_market = storage::get_lot_market(&env, lot_id)?;
+    if lot_market.vault != vault_addr || lot_market.pool != pool_addr {
+        return None;
+    }
     let lot = get_auction_lot(env, lot_id)?;
     if lot.status == AuctionStatus::Open {
         Some(lot)
