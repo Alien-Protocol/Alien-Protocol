@@ -1226,3 +1226,332 @@ fn exhausted_lot_keeps_unpaid_debt_visible() {
         AuctionStatus::Exhausted
     );
 }
+
+// ---------------------------------------------------------------------------
+// Swap settlement tests (issue #899)
+// ---------------------------------------------------------------------------
+
+/// A minimal mock Soroswap router for testing.
+///
+/// Accepts `amount_in` of `path[0]` from the invoking contract (via
+/// `transfer_from` using the allowance set by `swap.rs`) and delivers
+/// `amount_in * rate` of `path[1]` from its own pre-funded balance to `to`.
+///
+/// Panics when paused — used to trigger a mid-basket failure.
+#[contracttype]
+enum RouterKey {
+    Rate(Address),
+    Paused,
+}
+
+#[contract]
+struct MockRouterContract;
+
+#[contractimpl]
+impl MockRouterContract {
+    /// Set the exchange rate: 1 base unit of `asset_in` → `rate` base units of output.
+    pub fn set_rate(env: Env, asset_in: Address, rate: i128) {
+        env.storage()
+            .persistent()
+            .set(&RouterKey::Rate(asset_in), &rate);
+    }
+
+    /// Block all swaps to simulate a router failure.
+    pub fn set_paused(env: Env, paused: bool) {
+        env.storage()
+            .persistent()
+            .set(&RouterKey::Paused, &paused);
+    }
+
+    /// Minimal `swap_exact_tokens_for_tokens` with Soroswap v2 signature.
+    ///
+    /// Pulls `amount_in` of `path[0]` from the calling contract (the engine)
+    /// via its pre-set token allowance, then transfers `amount_in * rate` of
+    /// `path[1]` to `to` from the router's own balance.
+    pub fn swap_exact_tokens_for_tokens(
+        env: Env,
+        amount_in: i128,
+        amount_out_min: i128,
+        path: soroban_sdk::Vec<Address>,
+        to: Address,
+        _deadline: u64,
+    ) -> soroban_sdk::Vec<i128> {
+        let paused: bool = env
+            .storage()
+            .persistent()
+            .get(&RouterKey::Paused)
+            .unwrap_or(false);
+        if paused {
+            panic!("router paused");
+        }
+
+        let asset_in = path.get(0).expect("path[0] missing");
+        let asset_out = path.get(1).expect("path[1] missing");
+
+        let rate: i128 = env
+            .storage()
+            .persistent()
+            .get(&RouterKey::Rate(asset_in.clone()))
+            .expect("no rate configured for asset");
+
+        let amount_out = amount_in * rate;
+        assert!(amount_out >= amount_out_min, "slippage exceeded");
+
+        let router = env.current_contract_address();
+
+        // Pull collateral from `to` (the engine, which is also the caller) using
+        // its pre-set allowance.  In `swap.rs`, `to = engine`, and the engine
+        // approved `router` for `item.amount` of collateral before the call.
+        token::Client::new(&env, &asset_in).transfer_from(
+            &router,
+            &to,
+            &router,
+            &amount_in,
+        );
+
+        // Pay out borrow-asset from the router's own balance.
+        token::Client::new(&env, &asset_out).transfer(&router, &to, &amount_out);
+
+        let mut amounts = soroban_sdk::Vec::new(&env);
+        amounts.push_back(amount_in);
+        amounts.push_back(amount_out);
+        amounts
+    }
+}
+
+#[soroban_sdk::contractclient(name = "MockRouterClient")]
+#[allow(dead_code)]
+trait MockRouter {
+    fn set_rate(env: Env, asset_in: Address, rate: i128);
+    fn set_paused(env: Env, paused: bool);
+    fn swap_exact_tokens_for_tokens(
+        env: Env,
+        amount_in: i128,
+        amount_out_min: i128,
+        path: soroban_sdk::Vec<Address>,
+        to: Address,
+        deadline: u64,
+    ) -> soroban_sdk::Vec<i128>;
+}
+
+/// Build a liquidatable position, deploy and wire the mock router.
+///
+/// Exchange rate: 1:1 (1 collateral base unit → 1 borrow-asset base unit).
+/// The router is funded with enough borrow-asset to satisfy any fill amount.
+fn setup_swap_scenario(t: &TestSetup, crashed_price: i128) -> MockRouterClient<'static> {
+    t.collateral_admin.mint(&t.user, &COLLATERAL_DEPOSIT);
+    t.vault
+        .deposit(&t.user, &t.collateral_token, &COLLATERAL_DEPOSIT);
+    t.pool.borrow(&t.user, &t.borrow_token, &BORROW_AMOUNT);
+    t.oracle
+        .set_price(&t.admin, &t.collateral_token, &crashed_price, &1000);
+
+    let router_id = t.env.register(MockRouterContract, ());
+    let router = MockRouterClient::new(&t.env, &router_id);
+
+    // 1:1 rate — each seized collateral base unit yields one borrow-asset base unit.
+    router.set_rate(&t.collateral_token, &1_i128);
+    t.borrow_admin.mint(&router_id, &LIQUIDITY_SUPPLY);
+    t.engine.set_swap_router(&router_id);
+    assert_eq!(t.engine.get_swap_router(), Some(router_id.clone()));
+
+    router
+}
+
+/// A successful swap-based fill must:
+///  - reduce the borrower's debt by exactly `result.repaid`,
+///  - increase the pool's balance by exactly `result.repaid`,
+///  - forward the surplus (`net_usdc − repay`) to the liquidator,
+///  - leave no raw collateral with the liquidator,
+///  - leave the engine with zero residual balance,
+///  - report an 8% bonus on the repaid amount.
+#[test]
+fn swap_settlement_reconciles_repay_and_surplus() {
+    let t = setup();
+    let _router = setup_swap_scenario(&t, 6_000_000);
+
+    let debt_before = t.pool.get_user_debt(&t.user);
+    let liquidator_borrow_before = t.borrow_client.balance(&t.liquidator);
+    let pool_before = t.borrow_client.balance(&t.pool.address);
+
+    let deadline = t.env.ledger().timestamp() + 3600;
+    let result = t
+        .engine
+        .liquidate_via_swap(&t.liquidator, &t.user, &i128::MAX, &deadline);
+
+    // Debt delta.
+    let debt_after = t.pool.get_user_debt(&t.user);
+    assert_eq!(debt_before - debt_after, result.repaid, "debt delta");
+
+    // Pool received exactly repaid.
+    assert_eq!(
+        t.borrow_client.balance(&t.pool.address) - pool_before,
+        result.repaid,
+        "pool USDC delta"
+    );
+
+    // Liquidator received the surplus and no raw collateral.
+    assert_eq!(
+        t.borrow_client.balance(&t.liquidator) - liquidator_borrow_before,
+        result.swap_surplus,
+        "liquidator surplus"
+    );
+    assert_eq!(
+        t.collateral_client.balance(&t.liquidator),
+        0,
+        "no raw collateral to liquidator"
+    );
+
+    // Engine holds no residual.
+    assert_eq!(t.borrow_client.balance(&t.engine.address), 0);
+    assert_eq!(t.collateral_client.balance(&t.engine.address), 0);
+
+    // 8% bonus.
+    let expected_bonus = shared::ceil_div(
+        result.repaid * shared::LIQUIDATION_BONUS_BPS as i128,
+        10_000,
+    )
+    .unwrap();
+    assert_eq!(result.bonus, expected_bonus);
+}
+
+/// A router failure on a later basket leg must roll back all earlier
+/// collateral transfers.  After the failed swap, the direct fill path must
+/// still work and settle the same debt.
+#[test]
+fn swap_later_leg_failure_rolls_back_and_preserves_direct_fill() {
+    use soroban_sdk::testutils::Events;
+
+    let t = setup();
+
+    // Build a two-asset position.
+    let second_contract =
+        t.env.register_stellar_asset_contract_v2(Address::generate(&t.env));
+    let second = second_contract.address();
+    let second_admin = token::StellarAssetClient::new(&t.env, &second);
+    let second_client = token::Client::new(&t.env, &second);
+    t.vault
+        .add_supported_asset(&second, &shared::AssetConfig::default());
+    t.oracle
+        .set_price(&t.admin, &second, &INITIAL_COLLATERAL_PRICE, &997);
+
+    // `second` is the largest balance → first basket leg.
+    t.collateral_admin.mint(&t.user, &4_000_000_000);
+    second_admin.mint(&t.user, &6_000_000_000);
+    t.vault
+        .deposit(&t.user, &t.collateral_token, &4_000_000_000);
+    t.vault.deposit(&t.user, &second, &6_000_000_000);
+    t.pool.borrow(&t.user, &t.borrow_token, &BORROW_AMOUNT);
+
+    let crashed_price: i128 = 5_500_000;
+    t.oracle
+        .set_price(&t.admin, &t.collateral_token, &crashed_price, &1000);
+    t.oracle
+        .set_price(&t.admin, &second, &crashed_price, &1000);
+
+    // Deploy router with a rate for `second` only; no rate for `collateral_token`
+    // → second leg panics and the whole call reverts.
+    let router_id = t.env.register(MockRouterContract, ());
+    let router = MockRouterClient::new(&t.env, &router_id);
+    router.set_rate(&second, &1_i128);
+    t.borrow_admin.mint(&router_id, &LIQUIDITY_SUPPLY);
+    t.engine.set_swap_router(&router_id);
+
+    let user_col = t.vault.get_position_balance(&t.user, &t.collateral_token);
+    let user_sec = t.vault.get_position_balance(&t.user, &second);
+    let debt_before = t.pool.get_user_debt(&t.user);
+    let pool_before = t.borrow_client.balance(&t.pool.address);
+
+    let deadline = t.env.ledger().timestamp() + 3600;
+    assert!(
+        t.engine
+            .try_liquidate_via_swap(&t.liquidator, &t.user, &i128::MAX, &deadline)
+            .is_err(),
+        "swap with unsupported leg must fail"
+    );
+
+    // No events on a failed transaction.
+    assert!(
+        t.env.events().all().is_empty(),
+        "no events on failed swap"
+    );
+
+    // All accounting unchanged.
+    assert_eq!(
+        t.vault.get_position_balance(&t.user, &t.collateral_token),
+        user_col
+    );
+    assert_eq!(t.vault.get_position_balance(&t.user, &second), user_sec);
+    assert_eq!(t.pool.get_user_debt(&t.user), debt_before);
+    assert_eq!(t.borrow_client.balance(&t.pool.address), pool_before);
+    assert_eq!(t.collateral_client.balance(&t.engine.address), 0);
+    assert_eq!(second_client.balance(&t.engine.address), 0);
+    assert_eq!(t.borrow_client.balance(&t.engine.address), 0);
+
+    // Direct fill succeeds.
+    let direct = t.engine.liquidate(&t.liquidator, &t.user, &i128::MAX);
+    assert!(direct.repaid > 0);
+    assert_eq!(t.pool.get_user_debt(&t.user), debt_before - direct.repaid);
+}
+
+/// `liquidate_via_swap` must return `Err(NotInitialized)` when no router is
+/// configured.  The direct fill path must remain available.
+#[test]
+fn swap_settlement_requires_configured_router() {
+    let t = setup();
+    t.collateral_admin.mint(&t.user, &COLLATERAL_DEPOSIT);
+    t.vault
+        .deposit(&t.user, &t.collateral_token, &COLLATERAL_DEPOSIT);
+    t.pool.borrow(&t.user, &t.borrow_token, &BORROW_AMOUNT);
+    t.oracle
+        .set_price(&t.admin, &t.collateral_token, &6_000_000, &1000);
+
+    assert_eq!(t.engine.get_swap_router(), None);
+
+    let deadline = t.env.ledger().timestamp() + 3600;
+    assert_eq!(
+        t.engine
+            .try_liquidate_via_swap(&t.liquidator, &t.user, &i128::MAX, &deadline),
+        Err(Ok(EngineError::NotInitialized)),
+        "must reject when no router configured"
+    );
+
+    assert_eq!(t.pool.get_user_debt(&t.user), BORROW_AMOUNT);
+    assert_eq!(
+        t.vault.get_position_balance(&t.user, &t.collateral_token),
+        COLLATERAL_DEPOSIT
+    );
+
+    let direct = t.engine.liquidate(&t.liquidator, &t.user, &i128::MAX);
+    assert!(direct.repaid > 0);
+}
+
+/// An open auction lot must be reconciled when a swap fill clears the debt.
+#[test]
+fn swap_settlement_reconciles_open_auction_lot() {
+    let t = setup();
+    let _router = setup_swap_scenario(&t, 5_500_000);
+
+    let lot = t.engine.open_auction(&t.user);
+    assert_eq!(lot.status, AuctionStatus::Open);
+
+    let debt_before = t.pool.get_user_debt(&t.user);
+    let deadline = t.env.ledger().timestamp() + 3600;
+    let result = t
+        .engine
+        .liquidate_via_swap(&t.liquidator, &t.user, &i128::MAX, &deadline);
+
+    assert!(result.repaid > 0);
+
+    if result.repaid == debt_before {
+        let updated = t.engine.get_auction_lot(&lot.lot_id).unwrap();
+        assert_ne!(
+            updated.status,
+            AuctionStatus::Open,
+            "lot reconciled after full swap fill"
+        );
+    }
+
+    assert_eq!(t.borrow_client.balance(&t.engine.address), 0);
+    assert_eq!(t.collateral_client.balance(&t.engine.address), 0);
+}
