@@ -8,6 +8,7 @@ use shared::{
     ceil_div, CollateralAsset, BPS_DENOMINATOR, CLOSE_FACTOR_BPS, HEALTHY_HF_BPS,
     LIQUIDATION_BONUS_BPS, MIN_REMAINING_DEBT, TARGET_HF_BPS,
 };
+use crate::swap;
 
 /// Mirror of `collateral-vault`'s `PauseFlag`.
 ///
@@ -388,6 +389,244 @@ pub fn liquidate(
         repaid: repay,
         seized: seized_value,
         bonus,
+        swap_surplus: 0,
+    })
+}
+
+/// Swap-based liquidation: seize the borrower's collateral basket, convert it
+/// to USDC via the configured Soroswap router, and settle the borrower's debt
+/// in a single atomic transaction.
+///
+/// # Routing
+///
+/// When a Soroswap router is configured (`set_swap_router` has been called),
+/// the seized basket is routed through the swap adapter in `swap.rs`.  If no
+/// router is configured this function returns `Err(EngineError::NotInitialized)`
+/// and the caller should use the direct `liquidate` path instead.
+///
+/// # Surplus policy
+///
+/// Any borrow-asset received above the required `repay` amount is forwarded to
+/// the `liquidator`.  The engine never retains a residual balance.
+///
+/// # Rollback guarantee
+///
+/// A failure on any swap leg — including an unsupported token or insufficient
+/// liquidity — reverts all collateral movements and leaves the borrower's
+/// position and the pool's accounting unchanged.
+pub fn liquidate_via_swap(
+    env: Env,
+    liquidator: Address,
+    user: Address,
+    max_repay_amount: i128,
+    deadline: u64,
+) -> Result<LiquidationResult, EngineError> {
+    liquidator.require_auth();
+
+    if liquidator == user {
+        return Err(EngineError::Unauthorized);
+    }
+    if max_repay_amount <= 0 {
+        return Err(EngineError::InvalidAmount);
+    }
+
+    let vault_addr = storage::get_vault(&env).ok_or(EngineError::NotInitialized)?;
+    let pool_addr = storage::get_pool(&env).ok_or(EngineError::NotInitialized)?;
+    let oracle_addr = storage::get_oracle(&env).ok_or(EngineError::NotInitialized)?;
+
+    let vault = VaultClient::new(&env, &vault_addr);
+    let pool = PoolClient::new(&env, &pool_addr);
+
+    if vault.is_operation_paused(&VaultPauseFlag::Liquidation) {
+        return Err(EngineError::VaultPaused);
+    }
+    if pool.is_operation_paused(&PoolPauseFlag::Repay) {
+        return Err(EngineError::PoolPaused);
+    }
+
+    let engine_address = env.current_contract_address();
+
+    let registered_engine = match vault.try_get_liquidation_engine() {
+        Ok(Ok(Some(engine))) => engine,
+        _ => return Err(EngineError::Unauthorized),
+    };
+    if registered_engine != engine_address {
+        return Err(EngineError::Unauthorized);
+    }
+
+    // Reject zero-debt positions early.
+    match pool.try_get_user_debt(&user) {
+        Ok(Ok(0)) => return Err(EngineError::NotLiquidatable),
+        Ok(Ok(_)) => {}
+        _ => return Err(EngineError::RiskUnavailable),
+    }
+
+    let (max_partial_repay, debt_before) =
+        calculate_partial_repayment_and_debt(env.clone(), user.clone())?;
+    let repay = max_repay_amount.min(max_partial_repay);
+
+    let borrow_asset = match pool.try_get_borrow_asset() {
+        Ok(Ok(Some(asset))) => asset,
+        _ => return Err(EngineError::NotInitialized),
+    };
+
+    let bonus = calculate_bonus(env.clone(), repay)?;
+    let seized_value = repay.checked_add(bonus).ok_or(EngineError::Overflow)?;
+    let mut remaining_value = seized_value;
+
+    // Build the collateral basket using the same greedy largest-balance-first
+    // algorithm as `liquidate`.
+    let position = match vault.try_get_position(&user) {
+        Ok(Ok(pos)) => pos,
+        _ => return Err(EngineError::NoPosition),
+    };
+    let mut collateral = position.collateral;
+    let len = collateral.len();
+    let mut basket = soroban_sdk::Vec::new(&env);
+
+    for _ in 0..len {
+        if remaining_value <= 0 {
+            break;
+        }
+
+        let mut best_idx: Option<u32> = None;
+        let mut best_amount: i128 = 0;
+        for i in 0..len {
+            let candidate = collateral.get_unchecked(i);
+            if candidate.amount > best_amount {
+                best_amount = candidate.amount;
+                best_idx = Some(i);
+            }
+        }
+
+        let idx = best_idx.ok_or(EngineError::InvalidAmount)?;
+        let candidate = collateral.get_unchecked(idx);
+        let asset = candidate.asset.clone();
+        let balance = candidate.amount;
+
+        let asset_config = match vault.try_get_asset_config(&asset) {
+            Ok(Ok(config)) => config,
+            _ => return Err(EngineError::NoPosition),
+        };
+        let oracle = OracleClient::new(&env, &oracle_addr);
+        let price_data = match oracle.try_get_price_or_fail(&asset) {
+            Ok(Ok(pd)) => pd,
+            _ => return Err(EngineError::InvalidAmount),
+        };
+
+        let balance_value = shared::valuation::quote_value(
+            &env,
+            balance,
+            price_data.price,
+            asset_config.token_decimals,
+            asset_config.oracle_price_decimals,
+        )
+        .map_err(|_| EngineError::Overflow)?;
+        let seize_amount = if balance_value >= remaining_value {
+            let token_amount_needed = shared::valuation::tokens_for_quote(
+                &env,
+                remaining_value,
+                price_data.price,
+                asset_config.token_decimals,
+                asset_config.oracle_price_decimals,
+            )
+            .map_err(|_| EngineError::Overflow)?;
+            let actual = shared::valuation::quote_value(
+                &env,
+                token_amount_needed,
+                price_data.price,
+                asset_config.token_decimals,
+                asset_config.oracle_price_decimals,
+            )
+            .map_err(|_| EngineError::Overflow)?;
+            if actual > remaining_value {
+                return Err(EngineError::InvalidAmount);
+            }
+            remaining_value = 0;
+            token_amount_needed
+        } else {
+            remaining_value -= balance_value;
+            balance
+        };
+
+        collateral.set(
+            idx,
+            CollateralAsset {
+                asset: asset.clone(),
+                amount: 0,
+            },
+        );
+
+        basket.push_back(CollateralAsset {
+            asset,
+            amount: seize_amount,
+        });
+    }
+    if remaining_value > 0 {
+        return Err(EngineError::InvalidAmount);
+    }
+
+    // Seize the collateral basket into the engine contract.
+    // Snapshot the engine's borrow-asset balance *before* seize_batch so that
+    // swap_and_settle can compute net proceeds accurately.
+    let borrow_token = token::Client::new(&env, &borrow_asset);
+    let usdc_before_seize = borrow_token.balance(&engine_address);
+
+    if !matches!(
+        vault.try_seize_batch(
+            &engine_address,
+            &user,
+            &pool_addr,
+            &oracle_addr,
+            &basket,
+        ),
+        Ok(Ok(()))
+    ) {
+        return Err(EngineError::InvalidAmount);
+    }
+
+    // Attempt swap-based settlement.  Returns Err(NotInitialized) when no
+    // router is configured; the caller must use `liquidate` in that case.
+    let swap_ctx = SettlementContext {
+        payer: &liquidator,
+        collateral_recipient: &liquidator,
+        user: &user,
+        pool_addr: &pool_addr,
+        oracle_addr: &oracle_addr,
+        borrow_asset: &borrow_asset,
+        repay,
+        debt_before,
+        payer_already_authorized: true,
+    };
+    let swap_result = swap::swap_and_settle(&env, &swap_ctx, &basket, usdc_before_seize, deadline)?;
+
+    crate::auction::reconcile_after_sale(&env, &user, repay, debt_before - repay)?;
+
+    events::SaleSettled {
+        borrower: user.clone(),
+        payer: liquidator.clone(),
+        route: crate::types::SaleRoute::Swap,
+        lot_id: None,
+        collateral: basket,
+        repaid: repay,
+    }
+    .publish(&env);
+
+    events::Liquidated {
+        user: user.clone(),
+        liquidator: liquidator.clone(),
+        repaid: repay,
+        seized: seized_value,
+        bonus,
+    }
+    .publish(&env);
+
+    Ok(LiquidationResult {
+        user,
+        repaid: repay,
+        seized: seized_value,
+        bonus,
+        swap_surplus: swap_result.surplus,
     })
 }
 
