@@ -7,7 +7,7 @@ use crate::liquidate::{
     self, OracleClient, PoolClient, PoolPauseFlag, VaultClient, VaultPauseFlag,
 };
 use crate::storage;
-use crate::types::{AuctionFillQuote, AuctionLot, AuctionParams, AuctionStatus};
+use crate::types::{AuctionFillQuote, AuctionLot, AuctionParams, AuctionStatus, LotMarket};
 
 /// Default Dutch auction duration (1 hour), matching the default oracle freshness window.
 pub const DEFAULT_AUCTION_DURATION_SECS: u64 = 3_600;
@@ -115,25 +115,39 @@ pub fn open_auction(env: Env, user: Address) -> Result<AuctionLot, EngineError> 
     }
 
     let now = env.ledger().timestamp();
+    let current_market = LotMarket {
+        vault: vault_addr.clone(),
+        pool: pool_addr.clone(),
+    };
 
-    // Prevent duplicate active lots for the same borrower. If a previous lot
-    // has already reached expiry, transition it to `Expired` before opening a
+    // Prevent duplicate active lots for the same borrower within the same
+    // `(vault, pool)` market. If a previous lot has expired or belongs to a
+    // former market after a Vault/Pool rebind, transition it before opening a
     // fresh lot with a new `lot_id` and incremented `lot_version`.
     if let Some(active_id) = storage::get_active_lot_id(&env, &user) {
         if let Some(mut existing) = storage::get_lot(&env, active_id) {
             if existing.status == AuctionStatus::Open {
-                if now < existing.expires_at {
+                let same_market = storage::get_lot_market(&env, active_id)
+                    .map(|m| m == current_market)
+                    .unwrap_or(false);
+                if same_market && now < existing.expires_at {
                     return Err(EngineError::AuctionAlreadyOpen);
                 }
-                existing.status = AuctionStatus::Expired;
-                storage::set_lot(&env, &existing);
-                storage::remove_active_lot(&env, &user);
-                events::AuctionExpired {
-                    borrower: user.clone(),
-                    lot_id: existing.lot_id,
-                    version: existing.version,
+                if now >= existing.expires_at {
+                    existing.status = AuctionStatus::Expired;
+                    storage::set_lot(&env, &existing);
+                    storage::remove_active_lot(&env, &user);
+                    events::AuctionExpired {
+                        borrower: user.clone(),
+                        lot_id: existing.lot_id,
+                        version: existing.version,
+                    }
+                    .publish(&env);
+                } else {
+                    existing.status = AuctionStatus::Superseded;
+                    storage::set_lot(&env, &existing);
+                    storage::remove_active_lot(&env, &user);
                 }
-                .publish(&env);
             } else {
                 storage::remove_active_lot(&env, &user);
             }
@@ -187,6 +201,7 @@ pub fn open_auction(env: Env, user: Address) -> Result<AuctionLot, EngineError> 
     };
 
     storage::set_lot(&env, &lot);
+    storage::set_lot_market(&env, lot_id, &current_market);
     storage::set_active_lot(&env, &user, lot_id);
 
     events::AuctionOpened {
@@ -210,9 +225,16 @@ pub fn get_auction_lot(env: Env, lot_id: u64) -> Option<AuctionLot> {
     Some(lot)
 }
 
-/// Returns the borrower's currently active (open and un-expired) auction lot, if any.
+/// Returns the borrower's currently active (open and un-expired) auction lot
+/// for the currently bound `(vault, pool)` market, if any.
 pub fn get_active_auction(env: Env, user: Address) -> Option<AuctionLot> {
+    let vault_addr = storage::get_vault(&env)?;
+    let pool_addr = storage::get_pool(&env)?;
     let lot_id = storage::get_active_lot_id(&env, &user)?;
+    let lot_market = storage::get_lot_market(&env, lot_id)?;
+    if lot_market.vault != vault_addr || lot_market.pool != pool_addr {
+        return None;
+    }
     let lot = get_auction_lot(env, lot_id)?;
     if lot.status == AuctionStatus::Open {
         Some(lot)
@@ -340,20 +362,40 @@ pub fn preview_auction_fill(
         return Err(EngineError::InvalidAmount);
     }
 
-    let vault_addr = storage::get_vault(&env).ok_or(EngineError::NotInitialized)?;
-    let oracle_addr = storage::get_oracle(&env).ok_or(EngineError::NotInitialized)?;
-    let vault = VaultClient::new(&env, &vault_addr);
-    let oracle = OracleClient::new(&env, &oracle_addr);
+    let lot = live_lot(
+        &env,
+        storage::get_lot(&env, lot_id).ok_or(EngineError::AuctionNotFound)?,
+        None,
+        false, // quote_lot validates health through the live repayment solver.
+    )?;
+    quote_lot(&env, &lot, max_repay_amount)
+}
 
-    let lot = storage::get_lot(&env, lot_id).ok_or(EngineError::AuctionNotFound)?;
+fn quote_lot(
+    env: &Env,
+    lot: &AuctionLot,
+    max_repay_amount: i128,
+) -> Result<AuctionFillQuote, EngineError> {
+    if max_repay_amount <= 0 {
+        return Err(EngineError::InvalidAmount);
+    }
     if lot.status != AuctionStatus::Open {
         return Err(EngineError::AuctionExpired);
     }
-
+    let vault_addr = storage::get_vault(env).ok_or(EngineError::NotInitialized)?;
+    let oracle_addr = storage::get_oracle(env).ok_or(EngineError::NotInitialized)?;
+    let vault = VaultClient::new(env, &vault_addr);
+    let oracle = OracleClient::new(env, &oracle_addr);
     let now = env.ledger().timestamp();
     let price_bps = calculate_auction_price_bps(&lot.params, lot.started_at, lot.expires_at, now)?;
 
-    let mut repay_amount = max_repay_amount.min(lot.remaining_repay);
+    let pool_addr = storage::get_pool(env).ok_or(EngineError::NotInitialized)?;
+    let debt = PoolClient::new(env, &pool_addr).get_user_debt(&lot.borrower);
+    let live_limit = liquidate::calculate_partial_repayment(env.clone(), lot.borrower.clone())?;
+    let mut repay_amount = max_repay_amount
+        .min(lot.remaining_repay)
+        .min(live_limit)
+        .min(debt);
     if repay_amount <= 0 {
         return Err(EngineError::InvalidAmount);
     }
@@ -361,10 +403,11 @@ pub fn preview_auction_fill(
     let target_seized_quote = seized_quote_for_repay(repay_amount, price_bps)?;
     let mut remaining_quote = target_seized_quote;
     let mut covered_quote: i128 = 0;
+    let mut covered_before_rounding = false;
 
     let mut collateral = lot.basket.clone();
     let len = collateral.len();
-    let mut collateral_out: Vec<CollateralAsset> = Vec::new(&env);
+    let mut collateral_out: Vec<CollateralAsset> = Vec::new(env);
 
     for _ in 0..len {
         if remaining_quote <= 0 {
@@ -398,7 +441,7 @@ pub fn preview_auction_fill(
         };
 
         let balance_value = shared::valuation::quote_value(
-            &env,
+            env,
             balance,
             price_data.price,
             asset_config.token_decimals,
@@ -407,15 +450,16 @@ pub fn preview_auction_fill(
         .map_err(|_| EngineError::Overflow)?;
 
         let (take_tokens, take_quote) = if balance_value >= remaining_quote {
+            covered_before_rounding = true;
             let tokens = tokens_for_quote_floor(
-                &env,
+                env,
                 remaining_quote,
                 price_data.price,
                 asset_config.token_decimals,
                 asset_config.oracle_price_decimals,
             )?;
             let actual_quote = shared::valuation::quote_value(
-                &env,
+                env,
                 tokens,
                 price_data.price,
                 asset_config.token_decimals,
@@ -453,19 +497,36 @@ pub fn preview_auction_fill(
     }
 
     // If the lot basket could not cover the full requested quote (shortfall),
-    // cap the fillable repayment to floor(covered_quote * price_bps / 10_000).
-    if remaining_quote > 0 {
-        repay_amount = covered_quote
-            .checked_mul(price_bps as i128)
-            .ok_or(EngineError::Overflow)?
-            .checked_div(BPS_DENOMINATOR)
-            .ok_or(EngineError::Overflow)?;
+    // cap payment to the rounded-up recovery value of the actual basket.
+    if remaining_quote > 0 && !covered_before_rounding {
+        // Round payment UP so actual collateral never violates the recovery floor.
+        repay_amount = shared::ceil_div(
+            covered_quote
+                .checked_mul(price_bps as i128)
+                .ok_or(EngineError::Overflow)?,
+            BPS_DENOMINATOR,
+        )
+        .map_err(|_| EngineError::Overflow)?;
     }
 
+    if covered_quote
+        .checked_mul(price_bps as i128)
+        .ok_or(EngineError::Overflow)?
+        / BPS_DENOMINATOR
+        == 0
+    {
+        return Err(EngineError::InvalidAmount);
+    }
     if repay_amount <= 0 || collateral_out.is_empty() {
         return Err(EngineError::InvalidAmount);
     }
 
+    let residual = debt
+        .checked_sub(repay_amount)
+        .ok_or(EngineError::Overflow)?;
+    if residual > 0 && residual < shared::MIN_REMAINING_DEBT {
+        return Err(EngineError::InvalidAmount);
+    }
     let remaining_repay_after = lot
         .remaining_repay
         .checked_sub(repay_amount)
@@ -480,4 +541,230 @@ pub fn preview_auction_fill(
         collateral_out,
         remaining_repay_after,
     })
+}
+
+/// Reconcile only the snapshotted assets: deposits never enlarge an existing offer.
+fn live_lot(
+    env: &Env,
+    mut lot: AuctionLot,
+    known_debt: Option<i128>,
+    check_health: bool,
+) -> Result<AuctionLot, EngineError> {
+    if lot.status != AuctionStatus::Open {
+        return Ok(lot);
+    }
+    let market = storage::get_lot_market(env, lot.lot_id).ok_or(EngineError::StaleLot)?;
+    if Some(market.vault.clone()) != storage::get_vault(env)
+        || Some(market.pool.clone()) != storage::get_pool(env)
+    {
+        lot.status = AuctionStatus::Superseded;
+        return Ok(lot);
+    }
+    // Preserve expiry as a distinct historical outcome even if debt is later cured.
+    if env.ledger().timestamp() >= lot.expires_at {
+        lot.status = AuctionStatus::Expired;
+        return Ok(lot);
+    }
+    let pool = PoolClient::new(env, &market.pool);
+    let debt = known_debt.unwrap_or_else(|| pool.get_user_debt(&lot.borrower));
+    lot.remaining_repay = lot.remaining_repay.min(debt);
+    if debt == 0 {
+        lot.status = AuctionStatus::Cured;
+        return Ok(lot);
+    }
+    let vault = VaultClient::new(env, &market.vault);
+    let mut basket = Vec::new(env);
+    for item in lot.basket.iter() {
+        let available = vault.get_position_balance(&lot.borrower, &item.asset);
+        let amount = item.amount.min(available);
+        if amount > 0 {
+            basket.push_back(CollateralAsset {
+                asset: item.asset,
+                amount,
+            });
+        }
+    }
+    lot.basket = basket;
+    if lot.basket.is_empty() {
+        lot.status = AuctionStatus::Exhausted;
+    } else if lot.remaining_repay == 0 {
+        lot.status = AuctionStatus::Filled;
+    } else if check_health && vault.get_health_factor(&lot.borrower) >= shared::HEALTHY_HF_BPS {
+        lot.status = AuctionStatus::Cured;
+    }
+    Ok(lot)
+}
+
+fn save_transition(env: &Env, mut lot: AuctionLot) -> Result<AuctionLot, EngineError> {
+    lot.version = storage::next_lot_version(env, &lot.borrower)?;
+    storage::set_lot(env, &lot);
+    storage::extend_lot_ttl(env, lot.lot_id, &lot.borrower);
+    if lot.status != AuctionStatus::Open
+        && storage::get_active_lot_id(env, &lot.borrower) == Some(lot.lot_id)
+    {
+        storage::remove_active_lot(env, &lot.borrower);
+    }
+    events::AuctionUpdated {
+        borrower: lot.borrower.clone(),
+        lot_id: lot.lot_id,
+        version: lot.version,
+        status: lot.status,
+        remaining_repay: lot.remaining_repay,
+    }
+    .publish(env);
+    Ok(lot)
+}
+
+/// Used by every successful competing settlement. Future swap settlement must
+/// call this same hook after receiving and crediting repayment.
+pub(crate) fn reconcile_after_sale(
+    env: &Env,
+    user: &Address,
+    repaid: i128,
+    debt_after: i128,
+) -> Result<(), EngineError> {
+    if let Some(id) = storage::get_active_lot_id(env, user) {
+        if let Some(mut lot) = storage::get_lot(env, id) {
+            if lot.status == AuctionStatus::Open {
+                lot.remaining_repay = lot.remaining_repay.saturating_sub(repaid).max(0);
+                lot = live_lot(env, lot, Some(debt_after), true)?;
+                if matches!(lot.status, AuctionStatus::Cured | AuctionStatus::Filled) {
+                    lot.status = AuctionStatus::Superseded;
+                }
+                save_transition(env, lot)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bounded lookup of one lot and its original pool's live debt. No history scan.
+pub fn get_sale_status(env: Env, lot_id: u64) -> Result<crate::types::SaleStatus, EngineError> {
+    let lot = storage::get_lot(&env, lot_id).ok_or(EngineError::AuctionNotFound)?;
+    let market = storage::get_lot_market(&env, lot_id).ok_or(EngineError::StaleLot)?;
+    let debt = PoolClient::new(&env, &market.pool).get_user_debt(&lot.borrower);
+    Ok(crate::types::SaleStatus {
+        lot: live_lot(&env, lot, Some(debt), true)?,
+        outstanding_debt: debt,
+    })
+}
+
+/// Idempotent terminal closure; no funds move and no borrower lock is created.
+pub fn close_lot(env: Env, lot_id: u64) -> Result<AuctionLot, EngineError> {
+    let stored = storage::get_lot(&env, lot_id).ok_or(EngineError::AuctionNotFound)?;
+    if stored.status != AuctionStatus::Open {
+        return Ok(stored);
+    }
+    let lot = live_lot(&env, stored, None, true)?;
+    if lot.status == AuctionStatus::Open {
+        return Err(EngineError::AuctionStillOpen);
+    }
+    save_transition(&env, lot)
+}
+
+pub fn bid_auction(
+    env: Env,
+    buyer: Address,
+    lot_id: u64,
+    terms: crate::types::AuctionBid,
+) -> Result<AuctionFillQuote, EngineError> {
+    buyer.require_auth();
+    if env.ledger().timestamp() > terms.deadline {
+        return Err(EngineError::TermsExpired);
+    }
+    let stored = storage::get_lot(&env, lot_id).ok_or(EngineError::AuctionNotFound)?;
+    if buyer == stored.borrower {
+        return Err(EngineError::Unauthorized);
+    }
+    if stored.version != terms.expected_version {
+        return Err(EngineError::StaleLot);
+    }
+    let mut lot = live_lot(&env, stored, None, false)?;
+    if lot.status != AuctionStatus::Open {
+        return Err(EngineError::AuctionExpired);
+    }
+    let vault_addr = storage::get_vault(&env).ok_or(EngineError::NotInitialized)?;
+    let pool_addr = storage::get_pool(&env).ok_or(EngineError::NotInitialized)?;
+    let oracle_addr = storage::get_oracle(&env).ok_or(EngineError::NotInitialized)?;
+    let vault = VaultClient::new(&env, &vault_addr);
+    let pool = PoolClient::new(&env, &pool_addr);
+    if vault.is_operation_paused(&VaultPauseFlag::Liquidation) {
+        return Err(EngineError::VaultPaused);
+    }
+    if pool.is_operation_paused(&PoolPauseFlag::Repay) {
+        return Err(EngineError::PoolPaused);
+    }
+    let quote = quote_lot(&env, &lot, terms.max_payment)?;
+    if terms.min_collateral_out.len() > MAX_LOT_BASKET_ASSETS {
+        return Err(EngineError::CollateralLimit);
+    }
+    for (i, minimum) in terms.min_collateral_out.iter().enumerate() {
+        if minimum.amount <= 0
+            || terms
+                .min_collateral_out
+                .iter()
+                .take(i)
+                .any(|x| x.asset == minimum.asset)
+        {
+            return Err(EngineError::CollateralLimit);
+        }
+        let delivered = quote
+            .collateral_out
+            .iter()
+            .find(|x| x.asset == minimum.asset)
+            .map(|x| x.amount)
+            .unwrap_or(0);
+        if delivered < minimum.amount {
+            return Err(EngineError::CollateralLimit);
+        }
+    }
+    let debt = pool.get_user_debt(&lot.borrower);
+    let asset = pool.get_borrow_asset().ok_or(EngineError::NotInitialized)?;
+    liquidate::settle(
+        &env,
+        liquidate::SettlementContext {
+            payer: &buyer,
+            collateral_recipient: &buyer,
+            user: &lot.borrower,
+            pool_addr: &pool_addr,
+            oracle_addr: &oracle_addr,
+            borrow_asset: &asset,
+            repay: quote.repay_amount,
+            debt_before: debt,
+            payer_already_authorized: true,
+        },
+        &quote.collateral_out,
+    )?;
+    for sold in quote.collateral_out.iter() {
+        for i in 0..lot.basket.len() {
+            let mut item = lot.basket.get_unchecked(i);
+            if item.asset == sold.asset {
+                item.amount = item
+                    .amount
+                    .checked_sub(sold.amount)
+                    .ok_or(EngineError::Overflow)?;
+                lot.basket.set(i, item);
+                break;
+            }
+        }
+    }
+    lot.remaining_repay = lot
+        .remaining_repay
+        .checked_sub(quote.repay_amount)
+        .ok_or(EngineError::Overflow)?;
+    lot = live_lot(&env, lot, Some(debt - quote.repay_amount), true)?;
+    if lot.status == AuctionStatus::Cured {
+        lot.status = AuctionStatus::Filled;
+    }
+    save_transition(&env, lot.clone())?;
+    events::SaleSettled {
+        borrower: lot.borrower,
+        payer: buyer,
+        route: crate::types::SaleRoute::Auction,
+        lot_id: Some(lot_id),
+        collateral: quote.collateral_out.clone(),
+        repaid: quote.repay_amount,
+    }
+    .publish(&env);
+    Ok(quote)
 }

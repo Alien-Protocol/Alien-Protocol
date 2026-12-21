@@ -26,4 +26,8 @@ pub enum EngineError {
     AuctionExpired = 15,
     /// The supplied or snapshotted auction pricing parameters are out of bounds.
     InvalidAuctionParams = 16,
+    StaleLot = 17,
+    TermsExpired = 18,
+    CollateralLimit = 19,
+    AuctionStillOpen = 20,
 }

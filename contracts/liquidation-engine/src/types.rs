@@ -16,6 +16,15 @@ pub enum DataKey {
     ActiveLot(Address),
     /// Monotonic per-borrower lot version counter (never resets).
     LotVersion(Address),
+    /// Market `(vault, pool)` binding for a persisted lot keyed by `lot_id`.
+    LotMarket(u64),
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LotMarket {
+    pub vault: Address,
+    pub pool: Address,
 }
 
 #[contracttype]
@@ -35,6 +44,7 @@ pub enum AuctionStatus {
     Expired,
     Cured,
     Superseded,
+    Exhausted,
 }
 
 #[contracttype]
@@ -71,4 +81,28 @@ pub struct AuctionFillQuote {
     pub seized_value_quote: i128,
     pub collateral_out: Vec<CollateralAsset>,
     pub remaining_repay_after: i128,
+}
+
+/// Buyer-signed limits; stale versions must be previewed again.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuctionBid {
+    pub expected_version: u64,
+    pub max_payment: i128,
+    pub min_collateral_out: Vec<CollateralAsset>,
+    pub deadline: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaleRoute {
+    Direct,
+    Auction,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaleStatus {
+    pub lot: AuctionLot,
+    pub outstanding_debt: i128,
 }

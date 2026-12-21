@@ -72,3 +72,27 @@ pub struct AuctionExpired {
     pub lot_id: u64,
     pub version: u64,
 }
+
+/// Canonical accounting event. Legacy Liquidated is retained for compatibility.
+#[contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaleSettled {
+    #[topic]
+    pub borrower: Address,
+    pub payer: Address,
+    pub route: crate::types::SaleRoute,
+    pub lot_id: Option<u64>,
+    pub collateral: soroban_sdk::Vec<shared::CollateralAsset>,
+    pub repaid: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuctionUpdated {
+    #[topic]
+    pub borrower: Address,
+    pub lot_id: u64,
+    pub version: u64,
+    pub status: crate::types::AuctionStatus,
+    pub remaining_repay: i128,
+}

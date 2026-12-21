@@ -2,7 +2,10 @@
 use soroban_sdk::{contract, contractimpl, Address, Env};
 
 use errors::EngineError;
-use types::{AuctionFillQuote, AuctionLot, LiquidationResult};
+pub use types::{
+    AuctionBid, AuctionFillQuote, AuctionLot, AuctionStatus, LiquidationResult, SaleRoute,
+    SaleStatus,
+};
 
 #[contract]
 pub struct LiquidationContract;
@@ -83,6 +86,23 @@ impl LiquidationContract {
             Ok(amount) => amount,
             Err(e) => soroban_sdk::panic_with_error!(&env, e),
         }
+    }
+
+    pub fn bid_auction(
+        env: Env,
+        buyer: Address,
+        lot_id: u64,
+        terms: AuctionBid,
+    ) -> Result<AuctionFillQuote, EngineError> {
+        auction::bid_auction(env, buyer, lot_id, terms)
+    }
+
+    pub fn close_lot(env: Env, lot_id: u64) -> Result<AuctionLot, EngineError> {
+        auction::close_lot(env, lot_id)
+    }
+
+    pub fn get_sale_status(env: Env, lot_id: u64) -> Result<SaleStatus, EngineError> {
+        auction::get_sale_status(env, lot_id)
     }
 
     pub fn open_auction(env: Env, user: Address) -> Result<AuctionLot, EngineError> {

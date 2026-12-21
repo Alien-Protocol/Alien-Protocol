@@ -49,6 +49,7 @@ pub trait Vault {
     fn get_health_factor(env: Env, user: Address) -> i128;
     fn get_collateral_value(env: Env, user: Address) -> i128;
     fn get_position(env: Env, user: Address) -> shared::Position;
+    fn get_position_balance(env: Env, user: Address, asset: Address) -> i128;
     fn get_asset_config(env: Env, asset: Address) -> shared::AssetConfig;
     fn get_liquidation_engine(env: Env) -> Option<Address>;
     fn is_operation_paused(env: Env, operation: VaultPauseFlag) -> bool;
@@ -67,6 +68,123 @@ pub trait Pool {
 #[allow(dead_code)]
 pub trait Oracle {
     fn get_price_or_fail(env: Env, asset: Address) -> shared::types::PriceData;
+}
+
+fn balance_delta(after: i128, before: i128) -> Result<i128, EngineError> {
+    after.checked_sub(before).ok_or(EngineError::Overflow)
+}
+
+fn require_balance_delta(
+    env: &Env,
+    asset: &Address,
+    account: &Address,
+    before: i128,
+    expected: i128,
+) -> Result<(), EngineError> {
+    let after = token::Client::new(env, asset).balance(account);
+    if balance_delta(after, before)? != expected {
+        return Err(EngineError::InvalidAmount);
+    }
+    Ok(())
+}
+
+pub(crate) struct SettlementContext<'a> {
+    pub(crate) payer: &'a Address,
+    pub(crate) collateral_recipient: &'a Address,
+    pub(crate) user: &'a Address,
+    pub(crate) pool_addr: &'a Address,
+    pub(crate) oracle_addr: &'a Address,
+    pub(crate) borrow_asset: &'a Address,
+    pub(crate) repay: i128,
+    pub(crate) debt_before: i128,
+    pub(crate) payer_already_authorized: bool,
+}
+
+pub(crate) fn settle(
+    env: &Env,
+    context: SettlementContext<'_>,
+    basket: &soroban_sdk::Vec<CollateralAsset>,
+) -> Result<(), EngineError> {
+    if !context.payer_already_authorized {
+        context.payer.require_auth();
+    }
+
+    if context.repay <= 0 {
+        return Err(EngineError::InvalidAmount);
+    }
+
+    let pool = PoolClient::new(env, context.pool_addr);
+    if context.repay > context.debt_before {
+        return Err(EngineError::InvalidAmount);
+    }
+
+    let engine_address = env.current_contract_address();
+    let vault = VaultClient::new(
+        env,
+        &storage::get_vault(env).ok_or(EngineError::NotInitialized)?,
+    );
+
+    for item in basket.iter() {
+        if item.amount <= 0 {
+            return Err(EngineError::InvalidAmount);
+        }
+    }
+
+    if !matches!(
+        vault.try_seize_batch(
+            &engine_address,
+            context.user,
+            context.pool_addr,
+            context.oracle_addr,
+            basket,
+        ),
+        Ok(Ok(()))
+    ) {
+        return Err(EngineError::InvalidAmount);
+    }
+
+    for item in basket.iter() {
+        let token_client = token::Client::new(env, &item.asset);
+        if !matches!(
+            token_client.try_transfer(&engine_address, context.collateral_recipient, &item.amount,),
+            Ok(Ok(()))
+        ) {
+            return Err(EngineError::InvalidAmount);
+        }
+    }
+
+    let borrow_token = token::Client::new(env, context.borrow_asset);
+    let pool_before = borrow_token.balance(context.pool_addr);
+
+    if !matches!(
+        pool.try_repay_for(
+            context.payer,
+            context.user,
+            context.borrow_asset,
+            &context.repay,
+        ),
+        Ok(Ok(()))
+    ) {
+        return Err(EngineError::InvalidAmount);
+    }
+
+    require_balance_delta(
+        env,
+        context.borrow_asset,
+        context.pool_addr,
+        pool_before,
+        context.repay,
+    )?;
+
+    let debt_after = match pool.try_get_user_debt(context.user) {
+        Ok(Ok(debt)) => debt,
+        _ => return Err(EngineError::RiskUnavailable),
+    };
+    if balance_delta(context.debt_before, debt_after)? != context.repay {
+        return Err(EngineError::InvalidAmount);
+    }
+
+    Ok(())
 }
 
 /// Seize from the largest raw balance first. Equal balances follow position order.
@@ -114,11 +232,16 @@ pub fn liquidate(
         return Err(EngineError::Unauthorized);
     }
 
-    if !is_liquidatable(env.clone(), user.clone())? {
-        return Err(EngineError::NotLiquidatable);
+    // The repayment solver below validates live health. Avoid repeating the
+    // vault/oracle traversal here, which can exhaust WASM memory for baskets.
+    match pool.try_get_user_debt(&user) {
+        Ok(Ok(0)) => return Err(EngineError::NotLiquidatable),
+        Ok(Ok(_)) => {}
+        _ => return Err(EngineError::RiskUnavailable),
     }
 
-    let max_partial_repay = calculate_partial_repayment(env.clone(), user.clone())?;
+    let (max_partial_repay, debt_before) =
+        calculate_partial_repayment_and_debt(env.clone(), user.clone())?;
     let repay = max_repay_amount.min(max_partial_repay);
 
     let borrow_asset = match pool.try_get_borrow_asset() {
@@ -224,22 +347,32 @@ pub fn liquidate(
     if remaining_value > 0 {
         return Err(EngineError::InvalidAmount);
     }
-    if !matches!(
-        vault.try_seize_batch(&engine_address, &user, &pool_addr, &oracle_addr, &basket),
-        Ok(Ok(()))
-    ) {
-        return Err(EngineError::InvalidAmount);
-    }
-    for item in basket.iter() {
-        token::Client::new(&env, &item.asset).transfer(&engine_address, &liquidator, &item.amount);
-    }
+    settle(
+        &env,
+        SettlementContext {
+            payer: &liquidator,
+            collateral_recipient: &liquidator,
+            user: &user,
+            pool_addr: &pool_addr,
+            oracle_addr: &oracle_addr,
+            borrow_asset: &borrow_asset,
+            repay,
+            debt_before,
+            payer_already_authorized: true,
+        },
+        &basket,
+    )?;
 
-    if !matches!(
-        pool.try_repay_for(&liquidator, &user, &borrow_asset, &repay),
-        Ok(Ok(()))
-    ) {
-        return Err(EngineError::InvalidAmount);
+    crate::auction::reconcile_after_sale(&env, &user, repay, debt_before - repay)?;
+    events::SaleSettled {
+        borrower: user.clone(),
+        payer: liquidator.clone(),
+        route: crate::types::SaleRoute::Direct,
+        lot_id: None,
+        collateral: basket,
+        repaid: repay,
     }
+    .publish(&env);
 
     events::Liquidated {
         user: user.clone(),
@@ -302,6 +435,13 @@ pub fn calculate_bonus(env: Env, repaid_amount: i128) -> Result<i128, EngineErro
 /// The close factor normally caps repayment. Full settlement may clear an
 /// unsafe or dust residual, subject to collateral coverage.
 pub fn calculate_partial_repayment(env: Env, user: Address) -> Result<i128, EngineError> {
+    calculate_partial_repayment_and_debt(env, user).map(|(repay, _)| repay)
+}
+
+fn calculate_partial_repayment_and_debt(
+    env: Env,
+    user: Address,
+) -> Result<(i128, i128), EngineError> {
     let vault_addr = storage::get_vault(&env).ok_or(EngineError::NotInitialized)?;
     let pool_addr = storage::get_pool(&env).ok_or(EngineError::NotInitialized)?;
 
@@ -340,7 +480,7 @@ pub fn calculate_partial_repayment(env: Env, user: Address) -> Result<i128, Engi
     if covered < debt {
         let repay = covered.min(debt - MIN_REMAINING_DEBT);
         return if repay > 0 {
-            Ok(repay)
+            Ok((repay, debt))
         } else {
             Err(EngineError::InvalidAmount)
         };
@@ -404,7 +544,7 @@ pub fn calculate_partial_repayment(env: Env, user: Address) -> Result<i128, Engi
         .ok_or(EngineError::Overflow)?;
 
     if denominator <= 0 {
-        return Ok(debt);
+        return Ok((debt, debt));
     }
 
     // Calculate R = ceil_div(numerator, denominator)
@@ -449,13 +589,13 @@ pub fn calculate_partial_repayment(env: Env, user: Address) -> Result<i128, Engi
     };
 
     if post_hf < HEALTHY_HF_BPS {
-        return Ok(debt);
+        return Ok((debt, debt));
     }
 
     // Dust fallback: if debt - R > 0 and debt - R < MIN_REMAINING_DEBT, return full debt
     if remaining_debt > 0 && remaining_debt < MIN_REMAINING_DEBT {
-        return Ok(debt);
+        return Ok((debt, debt));
     }
 
-    Ok(repay)
+    Ok((repay, debt))
 }

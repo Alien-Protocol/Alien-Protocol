@@ -5,7 +5,7 @@
 use collateral_vault::{VaultContract, VaultContractClient};
 use lending_pool::{PoolContract, PoolContractClient};
 use soroban_sdk::testutils::{Address as _, Ledger};
-use soroban_sdk::{token, Address, Env};
+use soroban_sdk::{contract, contractimpl, contracttype, token, Address, Env};
 
 use super::super::*;
 use crate::errors::EngineError;
@@ -24,6 +24,72 @@ const LIQUIDITY_SUPPLY: i128 = 50_000_000_000;
 const BORROW_AMOUNT: i128 = 5_000_000_000;
 /// Ample borrow asset minted to the liquidator to execute liquidations.
 const LIQUIDATOR_FUNDS: i128 = 50_000_000_000;
+
+#[contracttype]
+enum BlockedTokenKey {
+    Balance(Address),
+    Blocked,
+}
+
+#[contract]
+struct BlockedTokenContract;
+
+#[contractimpl]
+impl BlockedTokenContract {
+    pub fn decimals(_env: Env) -> u32 {
+        7
+    }
+
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        let balance = env
+            .storage()
+            .persistent()
+            .get(&BlockedTokenKey::Balance(to.clone()))
+            .unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&BlockedTokenKey::Balance(to), &(balance + amount));
+    }
+
+    pub fn set_blocked(env: Env, address: Address) {
+        env.storage()
+            .persistent()
+            .set(&BlockedTokenKey::Blocked, &address);
+    }
+
+    pub fn balance(env: Env, address: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&BlockedTokenKey::Balance(address))
+            .unwrap_or(0)
+    }
+
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        from.require_auth();
+        let blocked: Option<Address> = env.storage().persistent().get(&BlockedTokenKey::Blocked);
+        if blocked == Some(to.clone()) {
+            panic!("blocked recipient");
+        }
+        let from_balance = Self::balance(env.clone(), from.clone());
+        let to_balance = Self::balance(env.clone(), to.clone());
+        env.storage()
+            .persistent()
+            .set(&BlockedTokenKey::Balance(from), &(from_balance - amount));
+        env.storage()
+            .persistent()
+            .set(&BlockedTokenKey::Balance(to), &(to_balance + amount));
+    }
+}
+
+#[soroban_sdk::contractclient(name = "BlockedTokenClient")]
+#[allow(dead_code)]
+trait BlockedToken {
+    fn decimals(env: Env) -> u32;
+    fn mint(env: Env, to: Address, amount: i128);
+    fn set_blocked(env: Env, address: Address);
+    fn balance(env: Env, address: Address) -> i128;
+    fn transfer(env: Env, from: Address, to: Address, amount: i128);
+}
 
 #[allow(dead_code)]
 struct TestSetup {
@@ -99,6 +165,9 @@ fn setup() -> TestSetup {
     let collateral_client = token::Client::new(&env, &collateral_token);
 
     let borrow_contract = env.register_stellar_asset_contract_v2(Address::generate(&env));
+    borrow_contract
+        .issuer()
+        .set_flag(soroban_sdk::testutils::IssuerFlags::RevocableFlag);
     let borrow_token = borrow_contract.address();
     let borrow_admin = token::StellarAssetClient::new(&env, &borrow_token);
     let borrow_client = token::Client::new(&env, &borrow_token);
@@ -297,15 +366,18 @@ fn test_liquidation_bonus_is_eight_percent_of_repaid_value() {
 
     let liquidator_borrow_before = borrow_client.balance(&liquidator);
     let liquidator_collateral_before = collateral_client.balance(&liquidator);
+    let pool_borrow_before = borrow_client.balance(&pool.address);
 
     let result = engine.liquidate(&liquidator, &user, &i128::MAX);
 
     let liquidator_borrow_after = borrow_client.balance(&liquidator);
     let liquidator_collateral_after = collateral_client.balance(&liquidator);
+    let pool_borrow_after = borrow_client.balance(&pool.address);
 
     // Liquidator paid exactly `result.repaid` of borrow asset
     let borrow_spent = liquidator_borrow_before - liquidator_borrow_after;
     assert_eq!(borrow_spent, result.repaid);
+    assert_eq!(pool_borrow_after - pool_borrow_before, result.repaid);
 
     // Liquidator received collateral tokens
     let collateral_received = liquidator_collateral_after - liquidator_collateral_before;
@@ -513,6 +585,37 @@ fn failed_final_payment_rolls_back_collateral_movements() {
 }
 
 #[test]
+fn failed_collateral_delivery_rolls_back_entire_fill() {
+    let t = setup();
+    let blocked_token = t.env.register(BlockedTokenContract, ());
+    let blocked_client = BlockedTokenClient::new(&t.env, &blocked_token);
+    blocked_client.set_blocked(&t.liquidator);
+    blocked_client.mint(&t.user, &COLLATERAL_DEPOSIT);
+    t.vault
+        .add_supported_asset(&blocked_token, &shared::AssetConfig::default());
+    t.oracle
+        .set_price(&t.admin, &blocked_token, &INITIAL_COLLATERAL_PRICE, &997);
+    t.vault
+        .deposit(&t.user, &blocked_token, &COLLATERAL_DEPOSIT);
+    t.pool.borrow(&t.user, &t.borrow_token, &BORROW_AMOUNT);
+    t.oracle
+        .set_price(&t.admin, &blocked_token, &6_000_000, &1000);
+
+    assert!(t
+        .engine
+        .try_liquidate(&t.liquidator, &t.user, &i128::MAX)
+        .is_err());
+    assert_eq!(blocked_client.balance(&t.liquidator), 0);
+    assert_eq!(blocked_client.balance(&t.vault.address), COLLATERAL_DEPOSIT);
+    assert_eq!(
+        t.vault.get_position_balance(&t.user, &blocked_token),
+        COLLATERAL_DEPOSIT
+    );
+    assert_eq!(t.pool.get_user_debt(&t.user), BORROW_AMOUNT);
+    assert_eq!(t.borrow_client.balance(&t.liquidator), LIQUIDATOR_FUNDS);
+}
+
+#[test]
 fn interest_is_redeemable_pro_rata_by_current_suppliers() {
     let t = setup();
     let second = Address::generate(&t.env);
@@ -674,4 +777,452 @@ fn position_writes_have_bounded_ledger_footprints() {
         [insertion, footprint()]
     }
     assert_eq!(measure(3), measure(96));
+}
+
+fn sale_position(t: &TestSetup) {
+    t.collateral_admin.mint(&t.user, &COLLATERAL_DEPOSIT);
+    t.vault
+        .deposit(&t.user, &t.collateral_token, &COLLATERAL_DEPOSIT);
+    t.pool.borrow(&t.user, &t.borrow_token, &BORROW_AMOUNT);
+    t.oracle
+        .set_price(&t.admin, &t.collateral_token, &5_500_000, &1000);
+}
+
+fn bid_terms(t: &TestSetup, lot: &AuctionLot, amount: i128) -> AuctionBid {
+    AuctionBid {
+        expected_version: lot.version,
+        max_payment: amount,
+        min_collateral_out: soroban_sdk::Vec::new(&t.env),
+        deadline: lot.expires_at,
+    }
+}
+
+#[test]
+fn auction_partial_then_full_settles_once_and_matches_events() {
+    use soroban_sdk::{events::Event, testutils::Events};
+    let t = setup();
+    sale_position(&t);
+    let lot = t.engine.open_auction(&t.user);
+    let cash = t.borrow_client.balance(&t.pool.address);
+    let debt = t.pool.get_user_debt(&t.user);
+    let terms = bid_terms(&t, &lot, 1_000_000_000);
+    let first = t.engine.bid_auction(&t.liquidator, &lot.lot_id, &terms);
+    let event = t.env.events().all().last().unwrap();
+    assert_eq!(t.pool.get_user_debt(&t.user), debt - first.repay_amount);
+    assert_eq!(
+        t.borrow_client.balance(&t.pool.address),
+        cash + first.repay_amount
+    );
+    assert_eq!(
+        t.collateral_client.balance(&t.liquidator),
+        first.collateral_out.get(0).unwrap().amount
+    );
+    let expected = crate::events::SaleSettled {
+        borrower: t.user.clone(),
+        payer: t.liquidator.clone(),
+        route: SaleRoute::Auction,
+        lot_id: Some(lot.lot_id),
+        collateral: first.collateral_out.clone(),
+        repaid: first.repay_amount,
+    };
+    assert_eq!(event.0, t.engine.address);
+    assert_eq!(event.1, expected.topics(&t.env));
+    assert_eq!(
+        soroban_sdk::vec![&t.env, event.2],
+        soroban_sdk::vec![&t.env, expected.data(&t.env)]
+    );
+    let updated = t.engine.get_auction_lot(&lot.lot_id).unwrap();
+    assert_eq!(updated.status, AuctionStatus::Open);
+    assert!(updated.version > lot.version);
+    assert_eq!(
+        updated.basket.get(0).unwrap().amount,
+        COLLATERAL_DEPOSIT - first.collateral_out.get(0).unwrap().amount
+    );
+    assert_eq!(
+        t.engine.try_bid_auction(&t.liquidator, &lot.lot_id, &terms),
+        Err(Ok(EngineError::StaleLot))
+    );
+    let second = t.engine.bid_auction(
+        &t.liquidator,
+        &lot.lot_id,
+        &bid_terms(&t, &updated, i128::MAX),
+    );
+    assert_eq!(
+        t.engine.get_sale_status(&lot.lot_id).lot.status,
+        AuctionStatus::Filled
+    );
+    assert_eq!(
+        t.pool.get_user_debt(&t.user),
+        debt - first.repay_amount - second.repay_amount
+    );
+    assert_eq!(t.collateral_client.balance(&t.engine.address), 0);
+    assert_eq!(t.borrow_client.balance(&t.engine.address), 0);
+}
+
+#[test]
+fn auction_preview_is_revalidated_after_cure_and_competing_direct_fill() {
+    let t = setup();
+    sale_position(&t);
+    let lot = t.engine.open_auction(&t.user);
+    let old = bid_terms(&t, &lot, 100_000_000);
+    t.engine.preview_auction_fill(&lot.lot_id, &old.max_payment);
+    t.engine.liquidate(&t.liquidator, &t.user, &100_000_000);
+    let live = t.engine.get_sale_status(&lot.lot_id).lot;
+    assert!(live.version > lot.version);
+    assert_eq!(
+        live.basket.get(0).unwrap().amount,
+        t.vault.get_position_balance(&t.user, &t.collateral_token)
+    );
+    assert_eq!(
+        t.engine.try_bid_auction(&t.liquidator, &lot.lot_id, &old),
+        Err(Ok(EngineError::StaleLot))
+    );
+    t.pool.repay(&t.user, &t.borrow_token, &i128::MAX);
+    assert!(t
+        .engine
+        .try_bid_auction(
+            &t.liquidator,
+            &lot.lot_id,
+            &bid_terms(&t, &live, 100_000_000)
+        )
+        .is_err());
+    // Withdrawing does not depend on an operator closing the stale lot.
+    let remaining = t.vault.get_position_balance(&t.user, &t.collateral_token);
+    t.vault.withdraw(&t.user, &t.collateral_token, &remaining);
+    assert_eq!(t.engine.close_lot(&lot.lot_id).status, AuctionStatus::Cured);
+    let closed = t.engine.close_lot(&lot.lot_id);
+    assert_eq!(closed, t.engine.close_lot(&lot.lot_id));
+}
+
+#[test]
+fn expired_zero_bid_lot_preserves_debt_and_direct_purchase_and_retry() {
+    let t = setup();
+    sale_position(&t);
+    let lot = t.engine.open_auction(&t.user);
+    t.env.ledger().set_timestamp(lot.expires_at);
+    t.oracle
+        .set_price(&t.admin, &t.collateral_token, &5_500_000, &lot.expires_at);
+    let debt = t.pool.get_user_debt(&t.user);
+    let cash = t.borrow_client.balance(&t.pool.address);
+    assert_eq!(
+        t.engine.get_sale_status(&lot.lot_id).lot.status,
+        AuctionStatus::Expired
+    );
+    assert_eq!(
+        t.engine.close_lot(&lot.lot_id).status,
+        AuctionStatus::Expired
+    );
+    assert_eq!(t.pool.get_user_debt(&t.user), debt);
+    assert_eq!(t.borrow_client.balance(&t.pool.address), cash);
+    t.engine.liquidate(&t.liquidator, &t.user, &100_000_000);
+    let fresh = t.engine.open_auction(&t.user);
+    assert!(fresh.lot_id > lot.lot_id);
+    assert_eq!(
+        t.engine.get_sale_status(&lot.lot_id).lot.status,
+        AuctionStatus::Expired
+    );
+    assert!(t.engine.get_sale_status(&lot.lot_id).outstanding_debt > 0);
+}
+
+/// Full accounting snapshot used for all rejected sale paths.
+fn sale_snapshot(
+    t: &TestSetup,
+    lot_id: u64,
+) -> (
+    i128,
+    i128,
+    i128,
+    shared::Position,
+    AuctionLot,
+    std::vec::Vec<i128>,
+) {
+    let balances = [
+        &t.user,
+        &t.liquidator,
+        &t.vault.address,
+        &t.engine.address,
+        &t.pool.address,
+        &t.lp,
+    ]
+    .iter()
+    .flat_map(|account| {
+        [
+            t.collateral_client.balance(account),
+            t.borrow_client.balance(account),
+        ]
+    })
+    .collect();
+    (
+        t.pool.get_user_debt(&t.user),
+        t.pool.get_total_supply(),
+        t.pool.get_total_borrowed(),
+        t.vault.get_position(&t.user),
+        t.engine.get_auction_lot(&lot_id).unwrap(),
+        balances,
+    )
+}
+
+#[test]
+fn auction_failed_limits_auth_and_funding_leave_all_accounting_unchanged() {
+    let t = setup();
+    sale_position(&t);
+    let lot = t.engine.open_auction(&t.user);
+    let before = sale_snapshot(&t, lot.lot_id);
+    let mut terms = bid_terms(&t, &lot, 100_000_000);
+    terms.deadline = 999;
+    assert_eq!(
+        t.engine.try_bid_auction(&t.liquidator, &lot.lot_id, &terms),
+        Err(Ok(EngineError::TermsExpired))
+    );
+    terms.deadline = lot.expires_at;
+    terms.min_collateral_out.push_back(shared::CollateralAsset {
+        asset: t.collateral_token.clone(),
+        amount: COLLATERAL_DEPOSIT,
+    });
+    assert_eq!(
+        t.engine.try_bid_auction(&t.liquidator, &lot.lot_id, &terms),
+        Err(Ok(EngineError::CollateralLimit))
+    );
+    terms.min_collateral_out = soroban_sdk::Vec::new(&t.env);
+    let unfunded = Address::generate(&t.env);
+    assert!(t
+        .engine
+        .try_bid_auction(&unfunded, &lot.lot_id, &terms)
+        .is_err());
+    assert_eq!(before, sale_snapshot(&t, lot.lot_id));
+    t.env.mock_auths(&[]);
+    assert!(t
+        .engine
+        .try_bid_auction(&t.liquidator, &lot.lot_id, &terms)
+        .is_err());
+    assert_eq!(before, sale_snapshot(&t, lot.lot_id));
+}
+
+#[test]
+fn issuer_restrictions_roll_back_direct_and_auction_sales() {
+    use soroban_sdk::testutils::IssuerFlags;
+    // Exercise missing recipient approval and revoked/frozen custody at each
+    // supported transfer destination, with the real Stellar Asset Contract.
+    for auction in [false, true] {
+        for destination in 0..4 {
+            let t = setup();
+            let restricted = t
+                .env
+                .register_stellar_asset_contract_v2(Address::generate(&t.env));
+            restricted.issuer().set_flag(IssuerFlags::RequiredFlag);
+            restricted.issuer().set_flag(IssuerFlags::RevocableFlag);
+            let asset = restricted.address();
+            let admin = token::StellarAssetClient::new(&t.env, &asset);
+            let client = token::Client::new(&t.env, &asset);
+            for account in [&t.user, &t.vault.address, &t.engine.address, &t.liquidator] {
+                admin.set_authorized(account, &true);
+            }
+            t.vault
+                .add_supported_asset(&asset, &shared::AssetConfig::default());
+            t.oracle
+                .set_price(&t.admin, &asset, &INITIAL_COLLATERAL_PRICE, &997);
+            admin.mint(&t.user, &COLLATERAL_DEPOSIT);
+            t.vault.deposit(&t.user, &asset, &COLLATERAL_DEPOSIT);
+            t.pool.borrow(&t.user, &t.borrow_token, &BORROW_AMOUNT);
+            t.oracle.set_price(&t.admin, &asset, &5_500_000, &1000);
+            let lot = t.engine.open_auction(&t.user);
+            let terms = bid_terms(&t, &lot, 100_000_000);
+            let rejected = match destination {
+                0 => t.engine.address.clone(),
+                1 => t.liquidator.clone(),
+                2 => t.vault.address.clone(),
+                _ => Address::generate(&t.env),
+            };
+            if destination < 3 {
+                admin.set_authorized(&rejected, &false);
+            }
+            let buyer = if destination == 3 {
+                t.borrow_admin.mint(&rejected, &LIQUIDATOR_FUNDS);
+                rejected.clone()
+            } else {
+                t.liquidator.clone()
+            };
+            let before = sale_snapshot(&t, lot.lot_id);
+            let collateral = [
+                client.balance(&t.vault.address),
+                client.balance(&t.engine.address),
+                client.balance(&buyer),
+            ];
+            if auction {
+                assert!(t
+                    .engine
+                    .try_bid_auction(&buyer, &lot.lot_id, &terms)
+                    .is_err());
+            } else {
+                assert!(t
+                    .engine
+                    .try_liquidate(&buyer, &t.user, &100_000_000)
+                    .is_err());
+            }
+            assert_eq!(before, sale_snapshot(&t, lot.lot_id));
+            assert_eq!(
+                collateral,
+                [
+                    client.balance(&t.vault.address),
+                    client.balance(&t.engine.address),
+                    client.balance(&buyer)
+                ]
+            );
+            admin.set_authorized(&rejected, &true);
+            let cash = t.borrow_client.balance(&t.pool.address);
+            let paid = if auction {
+                t.engine
+                    .bid_auction(&buyer, &lot.lot_id, &terms)
+                    .repay_amount
+            } else {
+                t.engine.liquidate(&buyer, &t.user, &100_000_000).repaid
+            };
+            assert_eq!(t.borrow_client.balance(&t.pool.address), cash + paid);
+            assert_eq!(t.pool.get_user_debt(&t.user), BORROW_AMOUNT - paid);
+            assert!(client.balance(&buyer) > 0);
+            assert_eq!(client.balance(&t.engine.address), 0);
+        }
+    }
+}
+
+#[test]
+fn mixed_basket_last_delivery_and_final_payment_rejections_are_atomic() {
+    use soroban_sdk::testutils::{Events, IssuerFlags};
+    for auction in [false, true] {
+        for reject_payment in [false, true] {
+            let t = setup();
+            let restricted = t
+                .env
+                .register_stellar_asset_contract_v2(Address::generate(&t.env));
+            restricted.issuer().set_flag(IssuerFlags::RevocableFlag);
+            let second = restricted.address();
+            let admin = token::StellarAssetClient::new(&t.env, &second);
+            let client = token::Client::new(&t.env, &second);
+            t.vault
+                .add_supported_asset(&second, &shared::AssetConfig::default());
+            t.oracle
+                .set_price(&t.admin, &second, &INITIAL_COLLATERAL_PRICE, &997);
+            // Largest balance is first; filling $200 necessarily reaches the second leg.
+            t.collateral_admin.mint(&t.user, &6_000_000_000);
+            admin.mint(&t.user, &4_000_000_000);
+            t.vault
+                .deposit(&t.user, &t.collateral_token, &6_000_000_000);
+            t.vault.deposit(&t.user, &second, &4_000_000_000);
+            t.pool.borrow(&t.user, &t.borrow_token, &BORROW_AMOUNT);
+            t.oracle
+                .set_price(&t.admin, &t.collateral_token, &2_000_000, &1000);
+            t.oracle.set_price(&t.admin, &second, &8_000_000, &1000);
+            let lot = t.engine.open_auction(&t.user);
+            let terms = bid_terms(&t, &lot, 2_000_000_000);
+            let quote = t
+                .engine
+                .preview_auction_fill(&lot.lot_id, &terms.max_payment);
+            assert_eq!(quote.collateral_out.len(), 2);
+            assert_eq!(quote.collateral_out.get(1).unwrap().asset, second);
+            if reject_payment {
+                // Freeze the funded payer's USDC after quoting; both collateral
+                // deliveries execute before repayment rejects the transfer.
+                t.borrow_admin.set_authorized(&t.liquidator, &false);
+            } else {
+                admin.set_authorized(&t.liquidator, &false);
+            }
+            let before = sale_snapshot(&t, lot.lot_id);
+            let balances = [
+                client.balance(&t.vault.address),
+                client.balance(&t.engine.address),
+                client.balance(&t.liquidator),
+            ];
+            if auction {
+                assert!(t
+                    .engine
+                    .try_bid_auction(&t.liquidator, &lot.lot_id, &terms)
+                    .is_err());
+            } else {
+                assert!(t
+                    .engine
+                    .try_liquidate(&t.liquidator, &t.user, &terms.max_payment)
+                    .is_err());
+            }
+            // Successful contract events from earlier nested legs are rolled back too.
+            assert!(t.env.events().all().is_empty());
+            assert_eq!(before, sale_snapshot(&t, lot.lot_id));
+            assert_eq!(
+                balances,
+                [
+                    client.balance(&t.vault.address),
+                    client.balance(&t.engine.address),
+                    client.balance(&t.liquidator)
+                ]
+            );
+            if reject_payment {
+                t.borrow_admin.set_authorized(&t.liquidator, &true);
+            } else {
+                admin.set_authorized(&t.liquidator, &true);
+            }
+            if auction {
+                t.engine.bid_auction(&t.liquidator, &lot.lot_id, &terms);
+            } else {
+                t.engine
+                    .liquidate(&t.liquidator, &t.user, &terms.max_payment);
+            }
+            assert!(client.balance(&t.liquidator) > 0);
+            assert!(t.collateral_client.balance(&t.liquidator) > 0);
+            assert_eq!(client.balance(&t.engine.address), 0);
+        }
+    }
+}
+
+#[test]
+fn auction_live_price_and_debt_changes_honor_buyer_limits_and_dust() {
+    let t = setup();
+    sale_position(&t);
+    let lot = t.engine.open_auction(&t.user);
+    let mut terms = bid_terms(&t, &lot, 100_000_000);
+    terms.min_collateral_out = t
+        .engine
+        .preview_auction_fill(&lot.lot_id, &terms.max_payment)
+        .collateral_out;
+    t.env.ledger().set_timestamp(1001);
+    t.oracle
+        .set_price(&t.admin, &t.collateral_token, &5_600_000, &1001);
+    let before = sale_snapshot(&t, lot.lot_id);
+    assert_eq!(
+        t.engine.try_bid_auction(&t.liquidator, &lot.lot_id, &terms),
+        Err(Ok(EngineError::CollateralLimit))
+    );
+    assert_eq!(before, sale_snapshot(&t, lot.lot_id));
+    let debt = t.pool.get_user_debt(&t.user);
+    terms.max_payment = debt - 1;
+    terms.min_collateral_out = soroban_sdk::Vec::new(&t.env);
+    assert!(t
+        .engine
+        .try_bid_auction(&t.liquidator, &lot.lot_id, &terms)
+        .is_err());
+    assert_eq!(before, sale_snapshot(&t, lot.lot_id));
+}
+
+#[test]
+fn exhausted_lot_keeps_unpaid_debt_visible() {
+    let t = setup();
+    sale_position(&t);
+    let lot = t.engine.open_auction(&t.user);
+    // Price collapse makes the offered collateral insufficient for its target.
+    t.env.ledger().set_timestamp(2800);
+    t.oracle
+        .set_price(&t.admin, &t.collateral_token, &1_000_000, &2800);
+    let filled = t
+        .engine
+        .bid_auction(&t.liquidator, &lot.lot_id, &bid_terms(&t, &lot, i128::MAX));
+    assert!(filled.repay_amount < BORROW_AMOUNT);
+    let state = t.engine.get_sale_status(&lot.lot_id);
+    assert_eq!(state.lot.status, AuctionStatus::Exhausted);
+    assert!(state.outstanding_debt > 0);
+    assert_eq!(
+        t.vault.get_position_balance(&t.user, &t.collateral_token),
+        0
+    );
+    assert_eq!(
+        t.engine.close_lot(&lot.lot_id).status,
+        AuctionStatus::Exhausted
+    );
 }
