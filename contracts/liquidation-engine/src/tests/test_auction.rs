@@ -468,3 +468,21 @@ fn test_preview_auction_fill_rejects_dust_floor_rounding_to_zero_collateral_or_r
         EngineError::InvalidAmount
     );
 }
+
+#[test]
+fn test_bump_auction_ttl_keeps_expired_lot_readable_by_id() {
+    let s = setup_position(true);
+    let lot = s.engine.open_auction(&s.user);
+
+    // Advance past expiry and past the TTL threshold, then bump TTL.
+    s.env.ledger().set_timestamp(lot.expires_at + 10);
+    let next_seq = 100 + AUCTION_TTL_EXTEND_LEDGERS - AUCTION_TTL_THRESHOLD_LEDGERS + 10;
+    s.env.ledger().set_sequence_number(next_seq);
+    s.engine.bump_auction_ttl(&lot.lot_id);
+
+    // Expired lot remains readable by stable lot_id while active lookup returns None.
+    let loaded = s.engine.get_auction_lot(&lot.lot_id).unwrap();
+    assert_eq!(loaded.lot_id, lot.lot_id);
+    assert_eq!(loaded.status, AuctionStatus::Expired);
+    assert_eq!(s.engine.get_active_auction(&s.user), None);
+}
