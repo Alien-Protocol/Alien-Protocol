@@ -44,6 +44,7 @@ pub enum AuctionStatus {
     Expired,
     Cured,
     Superseded,
+    Exhausted,
 }
 
 #[contracttype]
@@ -68,4 +69,40 @@ pub struct AuctionLot {
     pub started_at: u64,
     pub expires_at: u64,
     pub status: AuctionStatus,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuctionFillQuote {
+    pub lot_id: u64,
+    pub lot_version: u64,
+    pub price_bps: u32,
+    pub repay_amount: i128,
+    pub seized_value_quote: i128,
+    pub collateral_out: Vec<CollateralAsset>,
+    pub remaining_repay_after: i128,
+}
+
+/// Buyer-signed limits; stale versions must be previewed again.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuctionBid {
+    pub expected_version: u64,
+    pub max_payment: i128,
+    pub min_collateral_out: Vec<CollateralAsset>,
+    pub deadline: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaleRoute {
+    Direct,
+    Auction,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaleStatus {
+    pub lot: AuctionLot,
+    pub outstanding_debt: i128,
 }
