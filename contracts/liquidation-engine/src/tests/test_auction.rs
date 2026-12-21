@@ -468,3 +468,31 @@ fn test_preview_auction_fill_rejects_dust_floor_rounding_to_zero_collateral_or_r
         EngineError::InvalidAmount
     );
 }
+
+#[test]
+fn test_preview_auction_fill_rejects_non_positive_repay_and_unknown_lot() {
+    let s = setup_position(true);
+    let lot = s.engine.open_auction(&s.user);
+
+    assert_eq!(
+        s.engine
+            .try_preview_auction_fill(&lot.lot_id, &0)
+            .unwrap_err()
+            .unwrap(),
+        EngineError::InvalidAmount
+    );
+    assert_eq!(
+        s.engine
+            .try_preview_auction_fill(&lot.lot_id, &-5)
+            .unwrap_err()
+            .unwrap(),
+        EngineError::InvalidAmount
+    );
+    assert_eq!(
+        s.engine
+            .try_preview_auction_fill(&999, &100)
+            .unwrap_err()
+            .unwrap(),
+        EngineError::AuctionNotFound
+    );
+}
