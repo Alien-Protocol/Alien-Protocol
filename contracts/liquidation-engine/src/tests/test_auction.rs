@@ -365,8 +365,8 @@ fn test_preview_auction_fill_tracks_descending_price_and_bounds_to_lot() {
     assert_eq!(quote_start.lot_version, lot.version);
     assert_eq!(quote_start.price_bps, 10_000);
     // Floor rounding on $100 / $0.60 yields 1_666_666_666 tokens worth 999_999_999 quote units,
-    // so repay_amount is capped to the covered quote value rather than overcharging by 1 unit.
-    assert_eq!(quote_start.repay_amount, 999_999_999);
+    // the payment stays fixed while collateral rounds down by one quote unit.
+    assert_eq!(quote_start.repay_amount, 1_000_000_000);
     assert_eq!(quote_start.seized_value_quote, 999_999_999);
     assert_eq!(
         quote_start.remaining_repay_after,

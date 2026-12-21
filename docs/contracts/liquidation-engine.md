@@ -63,3 +63,66 @@ Seizure amounts are converted with a ceiling; if the ceiling would exceed the qu
 | `calculate_bonus` | read | 8% bonus, rounded up |
 
 Source: [contracts/liquidation-engine](../../contracts/liquidation-engine)
+
+## Auction settlement and status
+
+`bid_auction(buyer, lot_id, AuctionBid)` authenticates the buyer and binds
+`expected_version`, `max_payment`, per-asset `min_collateral_out`, and `deadline`.
+Use `preview_auction_fill` to obtain current quantities; previews are not reservations.
+Each bid rechecks the original market, live debt, health, available snapshotted
+collateral, pause gates, oracle prices, and repayment limits. A changed position
+can reduce the fill or reject the buyer's limits. Partial debt must leave at least
+`MIN_REMAINING_DEBT`; an invalid dust residual rejects rather than exceeding the
+buyer's payment limit. Collateral quantities round down. A genuinely insufficient
+basket caps payment with ceiling rounding to preserve minimum recovery; token
+rounding alone does not reduce payment and create a dust debt on a full close.
+
+Settlement uses the shared seizure/delivery/repayment path. Actual pool receipt
+and debt reduction must both equal repayment. The lot loses only sold quantities,
+its repayment target decreases, and its version advances. Failed authorization,
+funding, issuer transfers, or repayment rolls back all balances, events, and lot
+writes. Reusing an old version fails; preview again before retrying.
+
+`get_sale_status(lot_id)` reads one bounded lot (at most 16 assets) and its original
+pool's `outstanding_debt`. The returned lot reflects current cure, expiry, market
+replacement, and available collateral without writing storage. Historical
+`get_auction_lot` remains the stored record with effective expiry; use the sale
+status query for live reconciliation. `close_lot(lot_id)` persists a terminal
+outcome without moving funds and is idempotent. Closing a still-live offer rejects.
+
+| State | Meaning and next action |
+| --- | --- |
+| `Open` | Remaining offer; obtain a fresh quote/version before bidding. |
+| `Filled` | Auction target reached or its fill restored health/cleared debt. Inspect outstanding debt; this is not necessarily full loan repayment. |
+| `Cured` | Borrower repaid or restored health before settlement. Collateral withdrawal never requires lot closure. |
+| `Superseded` | A competing direct fill completed the target/cured the loan, or the configured vault/pool changed. |
+| `Exhausted` | No offered collateral remains; unpaid debt remains in the pool. |
+| `Expired` | Timestamp reached expiry; no repayment is implied. Direct liquidation remains available. |
+
+Expiry takes precedence over a later cure and remains distinguishable in history.
+Direct fills reconcile active lots against current vault balances and advance the
+version, preventing an old auction quote from consuming already-sold collateral.
+After expiry, close/reopen against the live position to obtain a new lot ID. No
+retry silently renews a lot or erases unpaid principal/interest. Keep auction
+records restored and call `bump_auction_ttl` before storage archival.
+
+### Settlement event accounting
+
+`SaleSettled` is the canonical accounting event for the implemented routes:
+
+- Topic: borrower; data: payer, `route` (`Direct` or `Auction`), optional `lot_id`,
+  exact collateral asset/amount vector, and actual `repaid`.
+- Exactly one event is published per successful fill, after repayment verification.
+- Legacy `Liquidated` is still emitted by direct liquidation. It describes the
+  same settlement: do **not** sum it with `SaleSettled`.
+- `AuctionOpened`, `AuctionExpired`, and `AuctionUpdated` describe lifecycle,
+  never repayment. `AuctionUpdated` includes version, status and remaining target.
+  A query may show effective expiry before a caller persists a closure event.
+- Failed calls have no successful settlement event; reverted diagnostic events
+  are not settlement records.
+
+This branch includes prerequisite lots/pricing/shared-settlement work from PRs
+#915, #916 and #918. Soroswap settlement (#899) and protected direct buy (#896)
+are not implemented here. Future swap settlement must invoke
+`reconcile_after_sale` only after verified repayment and publish the same accounting
+schema with an explicit swap route; no swap success or issuer coverage is claimed.
