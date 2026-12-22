@@ -149,6 +149,14 @@ cargo build --locked -p collateral-vault -p oracle-adapter --target wasm32v1-non
 cargo test --workspace --all-features
 ```
 
+Run the liquidation settlement and budget suite against compiled release WASMs (`make test-wasm`):
+
+```bash
+make test-wasm
+```
+
+`make test-wasm` builds all five release WASMs (`deployment-factory`, `collateral-vault`, `lending-pool`, `liquidation-engine`, `oracle-adapter`) and runs `liquidation-engine`'s `test_engine_integration` suite with `ALIEN_PROTOCOL_WASM_DIR` pointing to `target/wasm32v1-none/release`.
+
 Build and optimize all Soroban contract WASM files with Stellar CLI:
 
 ```bash

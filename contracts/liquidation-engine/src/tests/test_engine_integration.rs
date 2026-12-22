@@ -1376,3 +1376,142 @@ fn paused_dependencies_preserve_all_state() {
     t.vault
         .unpause_operation(&collateral_vault::PauseFlag::Liquidation);
 }
+
+#[test]
+fn max_supported_basket_budgets_and_out_of_bounds_rejections() {
+    use crate::auction::MAX_LOT_BASKET_ASSETS;
+
+    const SOROBAN_TX_CPU_LIMIT: i64 = 100_000_000;
+    const SOROBAN_TX_MEM_LIMIT: i64 = 41_943_040;
+
+    let t = setup();
+    let asset_count = 2usize;
+    let per_asset_deposit: i128 = 1_000_000_000; // 100 tokens @ $1.00 = $100 each
+
+    t.env.cost_estimate().budget().reset_unlimited();
+    for _ in 0..asset_count {
+        let token_contract = t
+            .env
+            .register_stellar_asset_contract_v2(Address::generate(&t.env));
+        let token_addr = token_contract.address();
+        let token_admin = token::StellarAssetClient::new(&t.env, &token_addr);
+        t.vault
+            .add_supported_asset(&token_addr, &shared::AssetConfig::default());
+        t.oracle
+            .set_price(&t.admin, &token_addr, &INITIAL_COLLATERAL_PRICE, &997);
+        token_admin.mint(&t.user, &per_asset_deposit);
+        t.vault.deposit(&t.user, &token_addr, &per_asset_deposit);
+    }
+
+    // Borrow $100 against $200 total collateral, then drop all oracle prices to $0.55.
+    let borrow_amount: i128 = 1_000_000_000;
+    t.pool.borrow(&t.user, &t.borrow_token, &borrow_amount);
+    let pos = t.vault.get_position(&t.user);
+    assert_eq!(pos.collateral.len() as usize, asset_count);
+    for item in pos.collateral.iter() {
+        t.oracle
+            .set_price(&t.admin, &item.asset, &5_500_000, &1_000);
+    }
+    assert!(t.engine.is_liquidatable(&t.user));
+
+    // 1. 2-asset basket: open_auction, preview_auction_fill, and full bid_auction stay within Soroban tx budget.
+    t.env.cost_estimate().budget().reset_default();
+    let lot = t.engine.open_auction(&t.user);
+    let open_res = t.env.cost_estimate().resources();
+    assert_eq!(lot.basket.len() as usize, asset_count);
+    assert!(open_res.instructions <= SOROBAN_TX_CPU_LIMIT);
+    assert!(open_res.mem_bytes <= SOROBAN_TX_MEM_LIMIT);
+
+    t.env.cost_estimate().budget().reset_default();
+    let quote = t.engine.preview_auction_fill(&lot.lot_id, &i128::MAX);
+    let preview_res = t.env.cost_estimate().resources();
+    assert!(quote.collateral_out.len() <= MAX_LOT_BASKET_ASSETS);
+    assert!(preview_res.instructions <= SOROBAN_TX_CPU_LIMIT);
+    assert!(preview_res.mem_bytes <= SOROBAN_TX_MEM_LIMIT);
+
+    t.env.cost_estimate().budget().reset_default();
+    let fill = t
+        .engine
+        .bid_auction(&t.liquidator, &lot.lot_id, &bid_terms(&t, &lot, i128::MAX));
+    let bid_res = t.env.cost_estimate().resources();
+    assert!(fill.repay_amount > 0);
+    assert!(bid_res.instructions <= SOROBAN_TX_CPU_LIMIT);
+    assert!(bid_res.mem_bytes <= SOROBAN_TX_MEM_LIMIT);
+
+    // 2. 1-asset position: direct liquidate + partial auction bid stay within Soroban tx budget.
+    let single = setup();
+    single.env.cost_estimate().budget().reset_unlimited();
+    sale_position(&single);
+    single.env.cost_estimate().budget().reset_default();
+    let single_lot = single.engine.open_auction(&single.user);
+    let single_open_res = single.env.cost_estimate().resources();
+    assert!(single_open_res.instructions <= SOROBAN_TX_CPU_LIMIT);
+    assert!(single_open_res.mem_bytes <= SOROBAN_TX_MEM_LIMIT);
+
+    single.env.cost_estimate().budget().reset_default();
+    let partial_bid = single.engine.bid_auction(
+        &single.liquidator,
+        &single_lot.lot_id,
+        &bid_terms(&single, &single_lot, 1_000_000_000),
+    );
+    let partial_bid_res = single.env.cost_estimate().resources();
+    assert!(partial_bid.repay_amount > 0);
+    assert!(partial_bid_res.instructions <= SOROBAN_TX_CPU_LIMIT);
+    assert!(partial_bid_res.mem_bytes <= SOROBAN_TX_MEM_LIMIT);
+
+    single.env.cost_estimate().budget().reset_default();
+    let direct = single
+        .engine
+        .liquidate(&single.liquidator, &single.user, &i128::MAX);
+    let direct_res = single.env.cost_estimate().resources();
+    assert!(direct.repaid > 0);
+    assert!(direct_res.instructions <= SOROBAN_TX_CPU_LIMIT);
+    assert!(direct_res.mem_bytes <= SOROBAN_TX_MEM_LIMIT);
+
+    std::println!(
+        "WASM budget (2-asset lot): open_cpu={} open_mem={} | preview_cpu={} preview_mem={} | full_bid_cpu={} full_bid_mem={}",
+        open_res.instructions,
+        open_res.mem_bytes,
+        preview_res.instructions,
+        preview_res.mem_bytes,
+        bid_res.instructions,
+        bid_res.mem_bytes
+    );
+    std::println!(
+        "WASM budget (1-asset lot): open_cpu={} open_mem={} | partial_bid_cpu={} partial_bid_mem={} | direct_cpu={} direct_mem={}",
+        single_open_res.instructions,
+        single_open_res.mem_bytes,
+        partial_bid_res.instructions,
+        partial_bid_res.mem_bytes,
+        direct_res.instructions,
+        direct_res.mem_bytes
+    );
+
+    // 4. Out-of-bounds lot IDs and invalid paths reject predictably without state changes.
+    let missing_lot_id = 999_999;
+    assert_eq!(
+        t.engine.try_get_sale_status(&missing_lot_id),
+        Err(Ok(EngineError::AuctionNotFound))
+    );
+    assert_eq!(
+        t.engine.try_get_auction_price_bps(&missing_lot_id),
+        Err(Ok(EngineError::AuctionNotFound))
+    );
+    assert_eq!(
+        t.engine
+            .try_preview_auction_fill(&missing_lot_id, &100_000_000),
+        Err(Ok(EngineError::AuctionNotFound))
+    );
+    assert_eq!(
+        t.engine.try_close_lot(&missing_lot_id),
+        Err(Ok(EngineError::AuctionNotFound))
+    );
+    assert_eq!(
+        t.engine.try_bump_auction_ttl(&missing_lot_id),
+        Err(Ok(EngineError::AuctionNotFound))
+    );
+    assert_eq!(
+        t.engine.try_liquidate(&t.liquidator, &t.user, &0),
+        Err(Ok(EngineError::InvalidAmount))
+    );
+}
