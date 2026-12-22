@@ -38,6 +38,21 @@ pub struct LiquidationResult {
 }
 
 #[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiquidationBasketPreview {
+    pub user: Address,
+    pub borrow_asset: Address,
+    pub debt: i128,
+    pub max_repay_amount: i128,
+    pub repay_amount: i128,
+    pub bonus: i128,
+    pub seized_value_quote: i128,
+    pub collateral_out: Vec<CollateralAsset>,
+    pub direct_available: bool,
+    pub active_lot_id: Option<u64>,
+}
+
+#[contracttype]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuctionStatus {
     Open,
