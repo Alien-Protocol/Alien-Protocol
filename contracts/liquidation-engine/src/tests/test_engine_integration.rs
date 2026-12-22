@@ -1258,9 +1258,7 @@ impl MockRouterContract {
 
     /// Block all swaps to simulate a router failure.
     pub fn set_paused(env: Env, paused: bool) {
-        env.storage()
-            .persistent()
-            .set(&RouterKey::Paused, &paused);
+        env.storage().persistent().set(&RouterKey::Paused, &paused);
     }
 
     /// Minimal `swap_exact_tokens_for_tokens` with Soroswap v2 signature.
@@ -1302,12 +1300,7 @@ impl MockRouterContract {
         // Pull collateral from `to` (the engine, which is also the caller) using
         // its pre-set allowance.  In `swap.rs`, `to = engine`, and the engine
         // approved `router` for `item.amount` of collateral before the call.
-        token::Client::new(&env, &asset_in).transfer_from(
-            &router,
-            &to,
-            &router,
-            &amount_in,
-        );
+        token::Client::new(&env, &asset_in).transfer_from(&router, &to, &router, &amount_in);
 
         // Pay out borrow-asset from the router's own balance.
         token::Client::new(&env, &asset_out).transfer(&router, &to, &amount_out);
@@ -1425,8 +1418,9 @@ fn swap_later_leg_failure_rolls_back_and_preserves_direct_fill() {
     let t = setup();
 
     // Build a two-asset position.
-    let second_contract =
-        t.env.register_stellar_asset_contract_v2(Address::generate(&t.env));
+    let second_contract = t
+        .env
+        .register_stellar_asset_contract_v2(Address::generate(&t.env));
     let second = second_contract.address();
     let second_admin = token::StellarAssetClient::new(&t.env, &second);
     let second_client = token::Client::new(&t.env, &second);
@@ -1446,8 +1440,7 @@ fn swap_later_leg_failure_rolls_back_and_preserves_direct_fill() {
     let crashed_price: i128 = 5_500_000;
     t.oracle
         .set_price(&t.admin, &t.collateral_token, &crashed_price, &1000);
-    t.oracle
-        .set_price(&t.admin, &second, &crashed_price, &1000);
+    t.oracle.set_price(&t.admin, &second, &crashed_price, &1000);
 
     // Deploy router with a rate for `second` only; no rate for `collateral_token`
     // → second leg panics and the whole call reverts.
@@ -1471,10 +1464,7 @@ fn swap_later_leg_failure_rolls_back_and_preserves_direct_fill() {
     );
 
     // No events on a failed transaction.
-    assert!(
-        t.env.events().all().is_empty(),
-        "no events on failed swap"
-    );
+    assert!(t.env.events().all().is_empty(), "no events on failed swap");
 
     // All accounting unchanged.
     assert_eq!(
@@ -1554,4 +1544,113 @@ fn swap_settlement_reconciles_open_auction_lot() {
 
     assert_eq!(t.borrow_client.balance(&t.engine.address), 0);
     assert_eq!(t.collateral_client.balance(&t.engine.address), 0);
+}
+
+// Each route starts with 5,000 supplied and 500 principal borrowed. A one-year
+// accrual adds 40 interest to the borrower's debt, but no lender claim until paid.
+fn accrue_lender_recovery_interest(t: &TestSetup, price: i128) {
+    let now = 1_000 + shared::SECONDS_PER_YEAR;
+    t.env.ledger().set_timestamp(now);
+    t.oracle
+        .set_price(&t.admin, &t.collateral_token, &price, &now);
+    let debt = t.pool.get_debt(&t.user);
+    assert_eq!(debt.principal, BORROW_AMOUNT);
+    assert_eq!(debt.accrued_interest, BORROW_AMOUNT * 8 / 100);
+    assert_eq!(t.pool.get_user_supply(&t.lp), LIQUIDITY_SUPPLY);
+    assert_eq!(
+        t.pool.get_available_liquidity(),
+        LIQUIDITY_SUPPLY - BORROW_AMOUNT
+    );
+}
+
+fn assert_lender_recovery_and_withdraw(t: &TestSetup, payment: i128) {
+    let accrued = BORROW_AMOUNT * 8 / 100;
+    let interest_paid = payment.min(accrued);
+    let principal_paid = payment - interest_paid;
+    let remaining_principal = BORROW_AMOUNT - principal_paid;
+    let expected_claim = LIQUIDITY_SUPPLY + interest_paid;
+    let expected_cash = LIQUIDITY_SUPPLY - BORROW_AMOUNT + payment;
+
+    assert_eq!(t.borrow_client.balance(&t.pool.address), expected_cash);
+    assert_eq!(t.pool.get_available_liquidity(), expected_cash);
+    assert_eq!(t.pool.get_total_borrowed(), remaining_principal);
+    assert_eq!(t.pool.get_user_supply(&t.lp), expected_claim);
+    let total_interest = shared::accrue_linear_interest(
+        BORROW_AMOUNT,
+        shared::V1_BORROW_APR_BPS,
+        t.env.ledger().timestamp() - 1_000,
+    )
+    .unwrap();
+    assert_eq!(
+        t.pool.get_user_debt(&t.user),
+        BORROW_AMOUNT + total_interest - payment
+    );
+    assert!(t
+        .pool
+        .try_withdraw_liquidity(&t.lp, &(expected_cash + 1))
+        .is_err());
+
+    t.pool.withdraw_liquidity(&t.lp, &expected_cash);
+    assert_eq!(t.borrow_client.balance(&t.lp), expected_cash);
+    assert_eq!(t.borrow_client.balance(&t.pool.address), 0);
+    assert_eq!(t.pool.get_available_liquidity(), 0);
+    assert_eq!(t.pool.get_user_supply(&t.lp), remaining_principal);
+    assert_eq!(t.pool.get_total_borrowed(), remaining_principal);
+    assert!(t.pool.try_withdraw_liquidity(&t.lp, &1).is_err());
+}
+
+#[test]
+fn direct_sale_reconciles_partial_recovery_and_lender_withdrawal() {
+    let t = setup();
+    sale_position(&t);
+    accrue_lender_recovery_interest(&t, 3_000_000);
+    let result = t.engine.liquidate(&t.liquidator, &t.user, &i128::MAX);
+    assert!(result.repaid > 0 && result.repaid < BORROW_AMOUNT);
+    assert_lender_recovery_and_withdraw(&t, result.repaid);
+}
+
+#[test]
+fn auction_sale_reconciles_partial_recovery_and_lender_withdrawal() {
+    let t = setup();
+    sale_position(&t);
+    accrue_lender_recovery_interest(&t, 5_500_000);
+    let lot = t.engine.open_auction(&t.user);
+    let quote = t.engine.bid_auction(
+        &t.liquidator,
+        &lot.lot_id,
+        &bid_terms(&t, &lot, 1_000_000_000),
+    );
+    assert!(quote.repay_amount > 0 && quote.repay_amount < BORROW_AMOUNT);
+    assert_lender_recovery_and_withdraw(&t, quote.repay_amount);
+}
+
+#[test]
+fn swap_sale_reconciles_partial_recovery_and_lender_withdrawal() {
+    let t = setup();
+    let _router = setup_swap_scenario(&t, 6_000_000);
+    accrue_lender_recovery_interest(&t, 6_000_000);
+    let result = t.engine.liquidate_via_swap(
+        &t.liquidator,
+        &t.user,
+        &200_000_000,
+        &(t.env.ledger().timestamp() + 3_600),
+    );
+    assert!(result.repaid > 0 && result.repaid < BORROW_AMOUNT);
+    assert_lender_recovery_and_withdraw(&t, result.repaid);
+}
+
+#[test]
+fn expired_unfilled_auction_adds_no_withdrawable_usdc() {
+    let t = setup();
+    sale_position(&t);
+    accrue_lender_recovery_interest(&t, 5_500_000);
+    let lot = t.engine.open_auction(&t.user);
+    t.env.ledger().set_timestamp(lot.expires_at);
+    t.oracle
+        .set_price(&t.admin, &t.collateral_token, &5_500_000, &lot.expires_at);
+    assert_eq!(
+        t.engine.close_lot(&lot.lot_id).status,
+        AuctionStatus::Expired
+    );
+    assert_lender_recovery_and_withdraw(&t, 0);
 }
