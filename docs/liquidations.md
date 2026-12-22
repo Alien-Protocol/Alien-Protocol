@@ -1,6 +1,146 @@
-# RWA liquidation specification and contributor guide
+# RWA liquidation specification and operator guide
 
-The lending pool recovers a loan when it receives the configured borrow asset (USDC in these examples). Today a funded liquidator calls `liquidate(liquidator, user, max_repay_amount)`. The engine checks eligibility, seizes the collateral basket, transfers it to the liquidator and calls the pool’s `repay_for`. The pool pulls the payment from the liquidator. A failed settlement rolls back the transfers. The buyer can subsequently hold or resell the RWA. [Engine implementation](../contracts/liquidation-engine/src/liquidate.rs) · [Pool repayment](../contracts/lending-pool/src/repay.rs) · [Pool liquidity](../contracts/lending-pool/src/liquidity.rs) · [Protocol architecture](arch.md)
+The lending pool recovers a loan when it receives the configured borrow asset (USDC in these examples). In the released ABI ([LiquidationContract](../contracts/liquidation-engine/src/lib.rs)), liquidations settle via **direct buy** (`liquidate`) or **Dutch auction** (`open_auction` / `preview_auction_fill` / `bid_auction` / `close_lot`). In both routes, `Engine` checks eligibility, seizes the collateral basket from `Vault`, forwards the collateral to the buyer/bidder, and calls `Pool.repay_for` to pull USDC directly from the buyer/bidder into `Pool`. Any failed check or transfer rolls back the entire transaction atomically. The buyer can subsequently hold, redeem, or resell the RWA collateral outside the pool. [Engine implementation](../contracts/liquidation-engine/src/liquidate.rs) · [Auction implementation](../contracts/liquidation-engine/src/auction.rs) · [Pool repayment](../contracts/lending-pool/src/repay.rs) · [Pool liquidity](../contracts/lending-pool/src/liquidity.rs) · [Protocol architecture](arch.md) · [Engine contract reference](contracts/liquidation-engine.md)
+
+> [!NOTE]
+> **Released ABI vs. Target Roadmap:** `liquidate` and the Dutch auction suite (`open_auction`, `bid_auction`, `close_lot`, `get_sale_status`, `get_auction_lot`, `get_active_auction`, `get_auction_price_bps`, `preview_auction_fill`, `bump_auction_ttl`) are **implemented** in the released ABI. Protected `direct_buy` (#896) and `liquidate_via_soroswap` (#899) remain target roadmap routes and are not yet exposed by `LiquidationContract`.
+
+## Operator and integration guide (released ABI)
+
+### 1. Configuration and wiring
+
+Deploy and initialize the four core contracts in order: **Oracle → Vault → Pool → Engine** (see [deployment guide](deployment.md) and [Caatinga workflow](../caatinga/README.md)).
+
+1. **Initialize contracts:**
+   - `Oracle.initialize(admin, staleness_threshold, providers)` (default staleness `3_600` s).
+   - `Vault.initialize(admin, pool, oracle, engine)` and confirm `Vault.set_liquidation_engine(engine)` matches `Engine.address` (required by both `liquidate` and `open_auction` / `bid_auction`).
+   - `Pool.initialize(admin, vault, oracle, borrow_token, interest_rate_bps)` (`borrow_token` must have 7 decimals, e.g. Testnet USDC; default `V1_BORROW_APR_BPS = 800`).
+   - `Engine.initialize(admin, vault, pool, oracle)`.
+2. **Configure assets and prices:**
+   - Publish a fresh price (`Oracle.set_price` or configured RedStone/Reflector feed) before adding collateral.
+   - Register each RWA collateral token on `Vault.add_supported_asset(asset, AssetConfig)` with token `decimals` (`7`), `oracle_decimals` (`7`), `max_ltv_bps` (`7_000` default), and `liquidation_threshold_bps` (`8_000` default).
+3. **Released economic constants and auction policy defaults:**
+   - `HEALTHY_HF_BPS = 10_000` (1.00×), `TARGET_HF_BPS = 11_000` (1.10×), `CLOSE_FACTOR_BPS = 5_000` (50%), `LIQUIDATION_BONUS_BPS = 800` (8%), `MIN_REMAINING_DEBT = 10_000_000` (`1.0000000` USDC).
+   - Dutch auction defaults (`default_auction_params()`): `duration_secs = 3_600` (allowed `300..=86_400`), `start_price_bps = 10_000` (allowed `10_000..=11_000`), `price_floor_bps = 8_000`, `max_discount_bps = 2_000` (allowed `0..=5_000`), `executor_reward_bps = 0` (allowed `0..=500`), `MAX_LOT_BASKET_ASSETS = 16`.
+4. **Pause controls and TTL maintenance:**
+   - `VaultPauseFlag::Liquidation` or `PoolPauseFlag::Repay` blocks `liquidate`, `open_auction`, and `bid_auction` (`EngineError::VaultPaused` / `PoolPaused`). `close_lot` and read queries remain available.
+   - Operators must keep persistent auction entries alive by calling `Engine.bump_auction_ttl(lot_id)` before Soroban storage archival.
+
+### 2. Collateral resale vs. Pool USDC receipt
+
+The protocol strictly separates **how the lending pool recovers USDC** from **how a liquidator monetizes seized RWA collateral**:
+
+- **How the Pool receives USDC:** Every implemented settlement (`liquidate` and `bid_auction`) pulls the borrow asset (**USDC**) directly from the buyer/bidder into `Pool` via `Pool.repay_for(payer, borrower, borrow_asset, repay)`. `Pool` credits accrued interest first (increasing lender share value pro rata) and reduces principal second, immediately increasing `Pool.get_available_liquidity()` (`total_supply - total_borrowed`) so lenders can redeem via `Pool.withdraw_liquidity`. `Pool` never receives, holds, or sells RWA collateral.
+- **How a liquidator resells collateral:** `Vault.seize_batch` transfers the seized RWA tokens `Vault -> Engine -> Buyer` in the same atomic transaction. `Engine` ends every transaction with **zero USDC** and **zero RWA tokens**. After settlement, the buyer owns the RWA tokens outright and can hold them to maturity, redeem them with the RWA issuer, or resell them on an external DEX/OTC venue (such as Soroswap) independently of the lending pool. *(An atomic on-chain `liquidate_via_soroswap` route is specified for #899 below, but is not yet in the released ABI.)*
+
+### 3. Issuer eligibility (regulated RWA / SAC tokens)
+
+For Stellar Asset Contracts (SACs) with `AUTH_REQUIRED` and `AUTH_REVOCABLE` flags:
+
+- **Every custody hop must be authorized and unfrozen:** Both `Vault -> Engine -> Buyer` (collateral) and `Buyer -> Pool` (USDC) must succeed at settlement time.
+- **Fail-closed atomic rollback:** Missing buyer trustline/approval, revoked `Engine` or `Buyer` authorization, frozen `Vault` collateral balance, or a frozen funded `Buyer` USDC balance reverts the entire transaction with zero balance, debt, lot, or event changes—including multi-asset mixed baskets where the final asset transfer fails.
+- **Authoritative check:** Issuers can revoke authorization between quote preview and submission, so transaction simulation/execution is authoritative.
+
+### 4. Quote discovery and auction timing
+
+1. **Check eligibility and live debt:**
+   - `Engine.is_liquidatable(user)` → `true` when `Pool.get_user_debt(user) > 0` and `Vault.get_health_factor(user) < 10_000`.
+   - `Engine.calculate_partial_repayment(user)` → maximum permitted repayment under the `50%` close factor and `11_000` bps target HF (or full/capped close when partial leaves dust or insufficient health).
+   - `Engine.calculate_bonus(repay)` → 8% direct-buy bonus (`ceil_div(repay * 800, 10_000)`).
+2. **Open or inspect an auction lot:**
+   - `Engine.get_active_auction(user)` → returns `Option<AuctionLot>` if an active lot exists; otherwise anyone can call `Engine.open_auction(user)` (moves `0` USDC and `0` RWA).
+   - `Engine.get_sale_status(lot_id)` → returns `SaleStatus { lot, outstanding_debt }` reflecting live cure, expiry, market rebind, and available collateral without mutating storage.
+   - `Engine.get_auction_price_bps(lot_id)` → current descending price in bps (`10_000` at `started_at`, descending linearly to `8_000` at `expires_at = started_at + 3_600`). Crossover with the 8% direct-buy bonus (`10_000 / 1.08 ≈ 9_259` bps) occurs at ~37% elapsed (`t ≈ 1_333` s for a `3_600` s lot).
+3. **Preview and submit a bounded bid:**
+   - `Engine.preview_auction_fill(lot_id, max_repay_amount)` → returns `AuctionFillQuote { lot_id, lot_version, price_bps, repay_amount, seized_value_quote, collateral_out, remaining_repay_after }`. Previews are **not reservations**.
+   - Construct `AuctionBid { expected_version, max_payment, min_collateral_out, deadline }` from the preview and call `Engine.bid_auction(buyer, lot_id, terms)`.
+   - If the lot version changed (due to a competing fill or direct buy), `bid_auction` fails with `EngineError::StaleLot` (`#17`); re-preview before retrying.
+
+### 5. Direct buys, expiry, and unsold debt
+
+- **Direct buys (`liquidate`):** Anyone with USDC can call `Engine.liquidate(liquidator, user, max_repay_amount)` at any time the position is liquidatable—before an auction opens, while an auction is open (which reconciles the active lot's basket and bumps `lot.version`), or after an auction expires. Returns `LiquidationResult { user, repaid, seized, bonus }`.
+- **Expiry (`now >= expires_at`):** `get_sale_status(lot_id)` immediately reports `AuctionStatus::Expired` once `now >= expires_at`. Calling `Engine.close_lot(lot_id)` persists the terminal status (`Expired`, `Cured`, `Superseded`, `Exhausted`, or `Filled`) with **zero fund movement** and is idempotent.
+- **Unsold debt and shortfall:** If an auction expires with zero bids or finishes `Exhausted` (collateral depleted below debt), `SaleStatus.outstanding_debt` and `Pool.get_user_debt(user)` keep the unpaid principal and interest live. Unpaid principal reduces `Pool.get_available_liquidity()` (`total_supply - total_borrowed`) until repaid or recovered. Operators can immediately fall back to `liquidate` or call `open_auction(user)` to open a fresh `lot_id` against the live position.
+
+### 6. Reproducible local fixture and Stellar CLI commands
+
+#### Run the local native and release-WASM fixtures
+
+Build the `collateral-vault` WASM fixture first (required by upgrade tests), then run the `liquidation-engine` suite, or build all release WASMs and run the integration suite against compiled WASM artifacts:
+
+```bash
+# 1. Native test suite (includes all liquidation-engine unit + integration tests)
+cargo build --locked -p collateral-vault --target wasm32v1-none --release
+cargo test --locked -p liquidation-engine
+
+# 2. Release-WASM integration suite (exercises real compiled .wasm contracts)
+make test-wasm
+```
+
+#### Stellar CLI examples (released ABI)
+
+Set `ENGINE`, `VAULT`, `POOL`, `USER`, `BUYER`, and `LOT_ID` from your deployment (`caatinga/caatinga.artifacts.json` on Testnet):
+
+```bash
+# Quote discovery
+stellar contract invoke --id "$ENGINE" --network testnet -- is_liquidatable --user "$USER"
+stellar contract invoke --id "$ENGINE" --network testnet -- calculate_partial_repayment --user "$USER"
+stellar contract invoke --id "$ENGINE" --network testnet -- get_active_auction --user "$USER"
+
+# Open a Dutch auction (permissionless, 0 funds moved)
+stellar contract invoke --id "$ENGINE" --source "$BUYER" --network testnet -- open_auction --user "$USER"
+
+# Preview and bid on an open lot
+stellar contract invoke --id "$ENGINE" --network testnet -- preview_auction_fill --lot_id "$LOT_ID" --max_repay_amount 1000000000
+stellar contract invoke --id "$ENGINE" --source "$BUYER" --network testnet -- bid_auction \
+  --buyer "$BUYER" --lot_id "$LOT_ID" \
+  --terms '{"expected_version":1,"max_payment":"1000000000","min_collateral_out":[{"asset":"'"$RWA"'","amount":"1000000000"}],"deadline":1735000000}'
+
+# Direct buy (available before, during, or after auction expiry)
+stellar contract invoke --id "$ENGINE" --source "$BUYER" --network testnet -- liquidate \
+  --liquidator "$BUYER" --user "$USER" --max_repay_amount 1000000000
+
+# Inspect live status, close expired/cured lot, and maintain TTL
+stellar contract invoke --id "$ENGINE" --network testnet -- get_sale_status --lot_id "$LOT_ID"
+stellar contract invoke --id "$ENGINE" --source "$BUYER" --network testnet -- close_lot --lot_id "$LOT_ID"
+stellar contract invoke --id "$ENGINE" --source "$BUYER" --network testnet -- bump_auction_ttl --lot_id "$LOT_ID"
+```
+
+### 7. Verified sample events and balance checks (local fixture)
+
+The assertions below are verified in [test_engine_integration.rs](../contracts/liquidation-engine/src/tests/test_engine_integration.rs) against both native and release-WASM contracts:
+
+#### Sample A — Successful Dutch auction partial fill then full fill (`auction_partial_then_full_settles_once_and_matches_events`)
+
+- **Setup:** Borrower deposits `1,000.0000000` RWA (`10_000_000_000` base units) at `$1.00`, borrows `500.0000000` USDC (`5_000_000_000`), and oracle price drops to `$0.55` (`5_500_000`). `open_auction(user)` creates lot `lot_id = 1`, `version = 1`, `status = Open`.
+- **Partial fill (`bid_auction` with `max_payment = 1_000_000_000` = `100.0000000` USDC):**
+  - **Emitted `SaleSettled` event** (from `Engine`):
+    - Topic: `[borrower]`
+    - Data: `{ payer: buyer, route: SaleRoute::Auction, lot_id: Some(1), collateral: [{ asset: RWA, amount: first.collateral_out[0].amount }], repaid: first.repay_amount }`
+  - **Lifecycle events:** `AuctionOpened` on open; `AuctionUpdated { borrower, lot_id: 1, version: 2, status: AuctionStatus::Open, remaining_repay }` on partial fill.
+  - **Balance & state checks after partial fill:**
+    - `Pool` USDC balance: `cash_before + first.repay_amount`
+    - `Pool.get_user_debt(user)`: `debt_before - first.repay_amount`
+    - `Buyer` RWA balance: `first.collateral_out[0].amount`
+    - `lot.basket[0].amount`: `10_000_000_000 - first.collateral_out[0].amount`
+    - Re-submitting the old `AuctionBid` (`expected_version = 1`) fails with `EngineError::StaleLot` (`#17`).
+- **Second fill (`bid_auction` with updated `expected_version = 2`, `max_payment = i128::MAX`):**
+  - `get_sale_status(lot_id).lot.status == AuctionStatus::Filled`
+  - `Pool.get_user_debt(user) == debt_before - first.repay_amount - second.repay_amount`
+  - `Engine` RWA balance `== 0` and `Engine` USDC balance `== 0`.
+
+#### Sample B — Failed route followed by direct purchase (`auction_failed_limits_auth_and_funding_leave_all_accounting_unchanged` & `expired_zero_bid_lot_preserves_debt_and_direct_purchase_and_retry`)
+
+1. **Failed auction bid rolls back cleanly:**
+   - Submitting `bid_auction` with `deadline < now` returns `Err(Ok(EngineError::TermsExpired))` (`#18`); with `min_collateral_out` above available fill returns `Err(Ok(EngineError::CollateralLimit))` (`#19`); with an unfunded buyer or missing auth fails.
+   - **Balance & event check:** `sale_snapshot` confirms **zero change** to `Pool.get_user_debt(user)`, `Pool.get_total_supply()`, `Pool.get_total_borrowed()`, `Vault.get_position(user)`, `AuctionLot`, and all participant RWA/USDC balances (`user`, `buyer`, `vault`, `engine`, `pool`, `lp`), and **zero** `SaleSettled` events are persisted.
+2. **Expired zero-bid lot followed by direct purchase (`liquidate`):**
+   - Advance ledger timestamp to `lot.expires_at` with zero bids.
+   - `get_sale_status(lot_id).lot.status == AuctionStatus::Expired`; `close_lot(lot_id)` persists `AuctionStatus::Expired` and emits `AuctionExpired { borrower, lot_id, version }` with **`0` USDC and `0` RWA moved** (`Pool.get_user_debt(user)` and `Pool` USDC balance unchanged).
+   - **Follow-up direct purchase:** Calling `liquidate(liquidator, user, 100_000_000)` settles atomically at the 8% bonus, emits **one** `SaleSettled { borrower, payer: liquidator, route: SaleRoute::Direct, lot_id: None, collateral, repaid }` (plus legacy `Liquidated` — do **not** sum both), reduces `Pool.get_user_debt(user)` by `repaid`, credits `Pool` USDC `+repaid`, and delivers `collateral` to `liquidator`.
+   - Calling `open_auction(user)` afterward opens a fresh `lot_id` (`fresh.lot_id > lot.lot_id`) against any remaining liquidatable debt.
+
+---
 
 ## Overview and routes
 

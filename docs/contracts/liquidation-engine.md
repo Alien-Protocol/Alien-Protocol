@@ -4,7 +4,7 @@ The engine is the settlement layer. It monitors position health, solves how much
 
 ## How it works
 
-For the proposed direct-buy, Soroswap and Dutch auction routes, see the [RWA liquidation contributor guide](../liquidations.md).
+For tested operator instructions, quote discovery, issuer eligibility, sample events, and the multi-route specification, see the [RWA liquidation operator guide and specification](../liquidations.md).
 
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"background": "#0B1020", "fontFamily": "Inter, ui-sans-serif, system-ui", "lineColor": "#A78BFA", "textColor": "#F8FAFC"}}}%%
@@ -57,12 +57,21 @@ Seizure amounts are converted with a ceiling; if the ceiling would exceed the qu
 
 | Function | Access | Purpose |
 | --- | --- | --- |
-| `liquidate` | liquidator | Full atomic settlement |
+| `liquidate` | liquidator | Direct atomic settlement (8% bonus) |
 | `is_liquidatable` | read | Debt > 0 and health factor < 10,000 bps |
 | `calculate_partial_repayment` | read | Solver: max repay under target HF and close factor |
 | `calculate_bonus` | read | 8% bonus, rounded up |
+| `open_auction` | permissionless | Open a bounded Dutch auction lot (0 funds moved) |
+| `preview_auction_fill` | read | Non-reserving quote for a lot at current price |
+| `bid_auction` | buyer | Bounded atomic auction fill (`expected_version`, limits, deadline) |
+| `close_lot` | permissionless | Persist terminal lot outcome (`Expired`, `Cured`, `Superseded`, `Exhausted`, `Filled`) |
+| `get_sale_status` | read | Live lot status + `outstanding_debt` without writing storage |
+| `get_auction_lot` | read | Stored `AuctionLot` record with effective expiry |
+| `get_active_auction` | read | Active `AuctionLot` for a borrower, if any |
+| `get_auction_price_bps` | read | Current descending auction price in bps |
+| `bump_auction_ttl` | permissionless | Extend persistent storage TTL for a lot |
 
-Source: [contracts/liquidation-engine](../../contracts/liquidation-engine)
+Source: [contracts/liquidation-engine](../../contracts/liquidation-engine) · [Operator and integration guide](../liquidations.md#operator-and-integration-guide-released-abi)
 
 ## Auction settlement and status
 

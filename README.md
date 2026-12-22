@@ -115,7 +115,7 @@ flowchart LR
     Engine -->|seize collateral| Vault
 ```
 
-A missing or expired price prevents the contract from approving new borrowing against that collateral. During liquidation, repayment and collateral seizure occur in one transaction. If the final payment fails, the collateral movements roll back. The integration suite exercises both outcomes. [Architecture and trust boundaries](docs/arch.md) · [Settlement tests](contracts/liquidation-engine/src/tests/test_engine_integration.rs)
+A missing or expired price prevents the contract from approving new borrowing against that collateral. During liquidation, repayment and collateral seizure occur in one transaction. If the final payment fails, the collateral movements roll back. The integration suite exercises both outcomes. [Architecture and trust boundaries](docs/arch.md) · [Liquidation operator guide](docs/liquidations.md) · [Liquidation engine reference](docs/contracts/liquidation-engine.md) · [Settlement tests](contracts/liquidation-engine/src/tests/test_engine_integration.rs)
 
 ## Verify the Testnet deployment
 
@@ -245,6 +245,8 @@ Alien-Protocol/
 │   └── shared/               # Shared protocol primitives
 ├── docs/
 │   ├── arch.md               # Architecture documentation
+│   ├── liquidations.md       # Liquidation operator guide and specification
+│   ├── contracts/            # Per-contract entry-point references
 │   └── oracle-sources.md     # Feed configuration and freshness rules
 ├── Cargo.toml                # Rust workspace configuration
 ├── caatinga/                 # Caatinga config, dependencies, artifacts, scripts, and docs
