@@ -44,7 +44,10 @@
 //! that case so the caller can fall through to direct fill.
 
 use shared::CollateralAsset;
-use soroban_sdk::{token, Address, Env, Vec};
+use soroban_sdk::{
+    auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation},
+    token, Address, Env, IntoVal, Vec,
+};
 
 use crate::errors::EngineError;
 use crate::liquidate::{PoolClient, SettlementContext};
@@ -220,18 +223,24 @@ pub fn swap_and_settle(
     }
 
     // The engine now holds exactly `ctx.repay` of borrow-asset (above baseline).
-    // Repay the borrower's debt using the engine contract as the direct payer.
-    // The engine authorizes its own invocations implicitly in Soroban.
+    // The pool pulls repayment through a nested token transfer, so authorize
+    // that transfer on behalf of the engine for this pool call.
     let pool = PoolClient::new(env, ctx.pool_addr);
     let pool_before = borrow_token.balance(ctx.pool_addr);
+    env.authorize_as_current_contract(soroban_sdk::vec![
+        env,
+        InvokerContractAuthEntry::Contract(SubContractInvocation {
+            context: ContractContext {
+                contract: borrow_asset.clone(),
+                fn_name: soroban_sdk::symbol_short!("transfer"),
+                args: (engine.clone(), ctx.pool_addr.clone(), ctx.repay).into_val(env),
+            },
+            sub_invocations: Vec::new(env),
+        })
+    ]);
 
     if !matches!(
-        pool.try_repay_for(
-            &engine,
-            ctx.user,
-            borrow_asset,
-            &ctx.repay,
-        ),
+        pool.try_repay_for(&engine, ctx.user, borrow_asset, &ctx.repay,),
         Ok(Ok(()))
     ) {
         return Err(EngineError::InvalidAmount);
@@ -259,10 +268,7 @@ pub fn swap_and_settle(
         return Err(EngineError::InvalidAmount);
     }
 
-    Ok(SwapSettlementResult {
-        net_usdc,
-        surplus,
-    })
+    Ok(SwapSettlementResult { net_usdc, surplus })
 }
 
 // ---------------------------------------------------------------------------

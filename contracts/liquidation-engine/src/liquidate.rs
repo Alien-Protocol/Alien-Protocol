@@ -3,12 +3,12 @@ use soroban_sdk::{contracttype, token, Address, Env};
 use crate::errors::EngineError;
 use crate::events;
 use crate::storage;
+use crate::swap;
 use crate::types::LiquidationResult;
 use shared::{
     ceil_div, CollateralAsset, BPS_DENOMINATOR, CLOSE_FACTOR_BPS, HEALTHY_HF_BPS,
     LIQUIDATION_BONUS_BPS, MIN_REMAINING_DEBT, TARGET_HF_BPS,
 };
-use crate::swap;
 
 /// Mirror of `collateral-vault`'s `PauseFlag`.
 ///
@@ -573,13 +573,7 @@ pub fn liquidate_via_swap(
     let usdc_before_seize = borrow_token.balance(&engine_address);
 
     if !matches!(
-        vault.try_seize_batch(
-            &engine_address,
-            &user,
-            &pool_addr,
-            &oracle_addr,
-            &basket,
-        ),
+        vault.try_seize_batch(&engine_address, &user, &pool_addr, &oracle_addr, &basket,),
         Ok(Ok(()))
     ) {
         return Err(EngineError::InvalidAmount);
