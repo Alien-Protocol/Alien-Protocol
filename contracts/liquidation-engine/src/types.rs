@@ -18,6 +18,7 @@ pub enum DataKey {
     LotVersion(Address),
     /// Market `(vault, pool)` binding for a persisted lot keyed by `lot_id`.
     LotMarket(u64),
+    SalePolicy(Address),
 }
 
 #[contracttype]
@@ -55,6 +56,16 @@ pub struct AuctionParams {
     pub price_floor_bps: u32,
     pub max_discount_bps: u32,
     pub executor_reward_bps: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SalePolicy {
+    pub direct_enabled: bool,
+    pub auction_enabled: bool,
+    pub auction: AuctionParams,
+    /// None means no Soroswap venue is approved for this asset.
+    pub soroswap_router: Option<Address>,
 }
 
 #[contracttype]
