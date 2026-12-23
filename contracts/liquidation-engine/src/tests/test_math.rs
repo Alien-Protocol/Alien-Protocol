@@ -314,4 +314,186 @@ mod tests {
             Err(EngineError::Overflow)
         );
     }
+
+    #[test]
+    fn test_preview_liquidation_agrees_with_execution_and_enforces_guards() {
+        use crate::{LiquidationContract, LiquidationContractClient};
+        use collateral_vault::{VaultContract, VaultContractClient};
+        use lending_pool::{PoolContract, PoolContractClient};
+        use oracle_adapter::{OracleContract, OracleContractClient};
+        use soroban_sdk::testutils::{Address as _, Ledger};
+        use soroban_sdk::{token, Address};
+
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000);
+
+        let admin = Address::generate(&env);
+        let user = Address::generate(&env);
+        let lp = Address::generate(&env);
+        let liquidator = Address::generate(&env);
+
+        let oracle_id = env.register(OracleContract, (&admin,));
+        let oracle = OracleContractClient::new(&env, &oracle_id);
+        oracle.initialize(&admin, &60, &soroban_sdk::Map::new(&env));
+
+        let vault_id = env.register(VaultContract, (&admin,));
+        let vault = VaultContractClient::new(&env, &vault_id);
+
+        let pool_id = env.register(PoolContract, (&admin,));
+        let pool = PoolContractClient::new(&env, &pool_id);
+
+        let engine_id = env.register(LiquidationContract, (&admin,));
+        let engine = LiquidationContractClient::new(&env, &engine_id);
+
+        let usdc_sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
+        let usdc = usdc_sac.address();
+        let usdc_admin = token::StellarAssetClient::new(&env, &usdc);
+
+        let rwa_a_sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
+        let rwa_a = rwa_a_sac.address();
+        let rwa_a_admin = token::StellarAssetClient::new(&env, &rwa_a);
+        let rwa_a_client = token::Client::new(&env, &rwa_a);
+
+        let rwa_b_sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
+        let rwa_b = rwa_b_sac.address();
+        let rwa_b_admin = token::StellarAssetClient::new(&env, &rwa_b);
+        let rwa_b_client = token::Client::new(&env, &rwa_b);
+
+        vault.initialize(&admin, &pool_id, &oracle_id, &engine_id);
+        pool.initialize(&admin, &vault_id, &oracle_id, &usdc, &800);
+        engine.initialize(&admin, &vault_id, &pool_id, &oracle_id);
+
+        vault.add_supported_asset(&rwa_a, &shared::AssetConfig::default());
+        vault.add_supported_asset(&rwa_b, &shared::AssetConfig::default());
+        oracle.set_price(&admin, &rwa_a, &10_000_000, &997);
+        oracle.set_price(&admin, &rwa_b, &10_000_000, &997);
+
+        usdc_admin.mint(&lp, &50_000_000_000);
+        pool.supply(&lp, &50_000_000_000);
+        usdc_admin.mint(&liquidator, &50_000_000_000);
+
+        // Single-collateral healthy position rejects preview_liquidation.
+        rwa_a_admin.mint(&user, &10_000_000_000); // 1,000 RWA-A
+        vault.deposit(&user, &rwa_a, &10_000_000_000);
+        pool.borrow(&user, &usdc, &5_000_000_000); // $500 debt
+        assert_eq!(
+            engine.try_preview_liquidation(&user, &i128::MAX),
+            Err(Ok(EngineError::NotLiquidatable))
+        );
+        assert_eq!(
+            engine.try_preview_liquidation(&user, &0),
+            Err(Ok(EngineError::InvalidAmount))
+        );
+
+        // Drop price to $0.60 -> liquidatable; single-collateral preview matches execution.
+        oracle.set_price(&admin, &rwa_a, &6_000_000, &1_000);
+        let single_preview = engine.preview_liquidation(&user, &1_000_000_000);
+        assert_eq!(single_preview.borrow_asset, usdc);
+        assert_eq!(single_preview.debt, 5_000_000_000);
+        assert_eq!(single_preview.repay_amount, 1_000_000_000);
+        assert!(single_preview.direct_available);
+        assert_eq!(single_preview.active_lot_id, None);
+        assert_eq!(single_preview.collateral_out.len(), 1);
+        let single_before = rwa_a_client.balance(&liquidator);
+        let single_result = engine.liquidate(&liquidator, &user, &1_000_000_000);
+        assert_eq!(single_result.repaid, single_preview.repay_amount);
+        assert_eq!(single_result.seized, single_preview.seized_value_quote);
+        assert_eq!(
+            rwa_a_client.balance(&liquidator) - single_before,
+            single_preview.collateral_out.get(0).unwrap().amount
+        );
+
+        // Stale oracle price rejects preview_liquidation.
+        env.ledger().set_timestamp(1_061);
+        assert!(engine
+            .try_preview_liquidation(&user, &1_000_000_000)
+            .is_err());
+
+        // Refresh prices and test mixed collateral (RWA-A: 400 @ $0.50 = $200, RWA-B: 300 @ $0.50 = $150, debt = $300).
+        let user_mix = Address::generate(&env);
+        oracle.set_price(&admin, &rwa_a, &10_000_000, &1_061);
+        oracle.set_price(&admin, &rwa_b, &10_000_000, &1_061);
+        rwa_a_admin.mint(&user_mix, &4_000_000_000);
+        rwa_b_admin.mint(&user_mix, &3_000_000_000);
+        vault.deposit(&user_mix, &rwa_a, &4_000_000_000);
+        vault.deposit(&user_mix, &rwa_b, &3_000_000_000);
+        pool.borrow(&user_mix, &usdc, &3_400_000_000);
+        env.ledger().set_timestamp(1_062);
+        oracle.set_price(&admin, &rwa_a, &5_000_000, &1_062);
+        oracle.set_price(&admin, &rwa_b, &5_000_000, &1_062);
+
+        // The shared basket builder must retain the current per-asset sale policy.
+        let mut policy = engine.get_sale_policy(&rwa_a);
+        policy.direct_enabled = false;
+        engine.set_sale_policy(&rwa_a, &policy);
+        assert_eq!(
+            engine.try_preview_liquidation(&user_mix, &i128::MAX),
+            Err(Ok(EngineError::SaleRouteDisabled))
+        );
+        let limited = engine.preview_liquidation(&user_mix, &100_000_000);
+        assert_eq!(limited.collateral_out.len(), 1);
+        assert_eq!(limited.collateral_out.get(0).unwrap().asset, rwa_b);
+        let before_a = rwa_a_client.balance(&liquidator);
+        let before_b = rwa_b_client.balance(&liquidator);
+        let limited_result = engine.liquidate(&liquidator, &user_mix, &100_000_000);
+        assert_eq!(limited_result.repaid, limited.repay_amount);
+        assert_eq!(rwa_a_client.balance(&liquidator), before_a);
+        assert_eq!(
+            rwa_b_client.balance(&liquidator) - before_b,
+            limited.collateral_out.get(0).unwrap().amount
+        );
+        policy.direct_enabled = true;
+        engine.set_sale_policy(&rwa_a, &policy);
+
+        // Pause reflects direct_available = false without hiding the preview.
+        vault.pause_operation(
+            &collateral_vault::PauseFlag::Liquidation,
+            &soroban_sdk::Symbol::new(&env, "maint"),
+        );
+        let paused_preview = engine.preview_liquidation(&user_mix, &i128::MAX);
+        assert!(!paused_preview.direct_available);
+        vault.unpause_operation(&collateral_vault::PauseFlag::Liquidation);
+
+        // Open an auction and verify active_lot_id is surfaced, then compare preview vs liquidate.
+        let lot = engine.open_auction(&user_mix);
+        let mixed_preview = engine.preview_liquidation(&user_mix, &i128::MAX);
+        assert!(mixed_preview.direct_available);
+        assert_eq!(mixed_preview.active_lot_id, Some(lot.lot_id));
+        assert_eq!(mixed_preview.collateral_out.len(), 2);
+        assert_eq!(mixed_preview.collateral_out.get(0).unwrap().asset, rwa_a);
+        assert_eq!(mixed_preview.collateral_out.get(1).unwrap().asset, rwa_b);
+
+        let before_a = rwa_a_client.balance(&liquidator);
+        let before_b = rwa_b_client.balance(&liquidator);
+        let result = engine.liquidate(&liquidator, &user_mix, &i128::MAX);
+        assert_eq!(result.repaid, mixed_preview.repay_amount);
+        assert_eq!(result.bonus, mixed_preview.bonus);
+        assert_eq!(result.seized, mixed_preview.seized_value_quote);
+        assert_eq!(
+            rwa_a_client.balance(&liquidator) - before_a,
+            mixed_preview.collateral_out.get(0).unwrap().amount
+        );
+        assert_eq!(
+            rwa_b_client.balance(&liquidator) - before_b,
+            mixed_preview.collateral_out.get(1).unwrap().amount
+        );
+
+        // Bounded rounding guard: high-unit-value 7-decimal token rejects 1-USDC preview when ceiling rounds up by > 1 stroop.
+        let indivisible_sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
+        let indivisible = indivisible_sac.address();
+        let indivisible_admin = token::StellarAssetClient::new(&env, &indivisible);
+        let user2 = Address::generate(&env);
+        vault.add_supported_asset(&indivisible, &shared::AssetConfig::default());
+        oracle.set_price(&admin, &indivisible, &1_000_000_000_000_000, &1_062);
+        indivisible_admin.mint(&user2, &2); // 2 stroops worth $10 each = $20
+        vault.deposit(&user2, &indivisible, &2);
+        pool.borrow(&user2, &usdc, &100_000_000); // $10 debt
+        env.ledger().set_timestamp(1_063);
+        oracle.set_price(&admin, &indivisible, &600_000_000_000_000, &1_063); // 2 stroops worth $6 each = $12
+        assert_eq!(
+            engine.try_preview_liquidation(&user2, &10_000_000),
+            Err(Ok(EngineError::InvalidAmount))
+        );
+    }
 }

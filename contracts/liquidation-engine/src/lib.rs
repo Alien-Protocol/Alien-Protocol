@@ -3,8 +3,8 @@ use soroban_sdk::{contract, contractimpl, Address, Env};
 
 use errors::EngineError;
 pub use types::{
-    AuctionBid, AuctionFillQuote, AuctionLot, AuctionParams, AuctionStatus, LiquidationResult,
-    SalePolicy, SaleRoute, SaleStatus,
+    AuctionBid, AuctionFillQuote, AuctionLot, AuctionParams, AuctionStatus,
+    LiquidationBasketPreview, LiquidationResult, SalePolicy, SaleRoute, SaleStatus,
 };
 
 #[contract]
@@ -98,6 +98,14 @@ impl LiquidationContract {
             Ok(amount) => amount,
             Err(e) => soroban_sdk::panic_with_error!(&env, e),
         }
+    }
+
+    pub fn preview_liquidation(
+        env: Env,
+        user: Address,
+        max_repay_amount: i128,
+    ) -> Result<LiquidationBasketPreview, EngineError> {
+        liquidate::preview_liquidation(env, user, max_repay_amount)
     }
 
     pub fn bid_auction(

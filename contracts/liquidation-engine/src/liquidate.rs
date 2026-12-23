@@ -3,7 +3,7 @@ use soroban_sdk::{contracttype, token, Address, Env};
 use crate::errors::EngineError;
 use crate::events;
 use crate::storage;
-use crate::types::LiquidationResult;
+use crate::types::{LiquidationBasketPreview, LiquidationResult};
 use shared::{
     ceil_div, CollateralAsset, BPS_DENOMINATOR, CLOSE_FACTOR_BPS, HEALTHY_HF_BPS,
     LIQUIDATION_BONUS_BPS, MIN_REMAINING_DEBT, TARGET_HF_BPS,
@@ -251,116 +251,7 @@ pub fn liquidate(
 
     let bonus = calculate_bonus(env.clone(), repay)?;
     let seized_value = repay.checked_add(bonus).ok_or(EngineError::Overflow)?;
-    let mut remaining_value = seized_value;
-
-    // Seize collateral starting from the user's largest-balance asset (ties
-    // broken by order in `get_position`), moving to the next asset whenever
-    // one balance is insufficient to cover the remaining seized value.
-    let position = match vault.try_get_position(&user) {
-        Ok(Ok(pos)) => pos,
-        _ => return Err(EngineError::NoPosition),
-    };
-    let mut collateral = position.collateral;
-    let len = collateral.len();
-    let mut basket = soroban_sdk::Vec::new(&env);
-    let mut route_limited = false;
-    for i in 0..len {
-        let mut item = collateral.get_unchecked(i);
-        if item.amount > 0 && !storage::get_sale_policy(&env, &item.asset).direct_enabled {
-            item.amount = 0;
-            collateral.set(i, item);
-            route_limited = true;
-        }
-    }
-    let insufficient_collateral = if route_limited {
-        EngineError::SaleRouteDisabled
-    } else {
-        EngineError::InvalidAmount
-    };
-
-    for _ in 0..len {
-        if remaining_value <= 0 {
-            break;
-        }
-
-        let mut best_idx: Option<u32> = None;
-        let mut best_amount: i128 = 0;
-        for i in 0..len {
-            let candidate = collateral.get_unchecked(i);
-            if candidate.amount > best_amount {
-                best_amount = candidate.amount;
-                best_idx = Some(i);
-            }
-        }
-
-        let idx = best_idx.ok_or(insufficient_collateral)?;
-        let candidate = collateral.get_unchecked(idx);
-        let asset = candidate.asset.clone();
-        let balance = candidate.amount;
-
-        let asset_config = match vault.try_get_asset_config(&asset) {
-            Ok(Ok(config)) => config,
-            _ => return Err(EngineError::NoPosition),
-        };
-        let price_data = match oracle.try_get_price_or_fail(&asset) {
-            Ok(Ok(pd)) => pd,
-            _ => return Err(EngineError::InvalidAmount),
-        };
-
-        let balance_value = shared::valuation::quote_value(
-            &env,
-            balance,
-            price_data.price,
-            asset_config.token_decimals,
-            asset_config.oracle_price_decimals,
-        )
-        .map_err(|_| EngineError::Overflow)?;
-        let seize_amount = if balance_value >= remaining_value {
-            let token_amount_needed = shared::valuation::tokens_for_quote(
-                &env,
-                remaining_value,
-                price_data.price,
-                asset_config.token_decimals,
-                asset_config.oracle_price_decimals,
-            )
-            .map_err(|_| EngineError::Overflow)?;
-            // An indivisible token unit may be worth much more than the
-            // entire quoted payment. Reject a ceiling conversion that would
-            // take even one additional whole quote base unit from the user.
-            let actual = shared::valuation::quote_value(
-                &env,
-                token_amount_needed,
-                price_data.price,
-                asset_config.token_decimals,
-                asset_config.oracle_price_decimals,
-            )
-            .map_err(|_| EngineError::Overflow)?;
-            if actual > remaining_value {
-                return Err(EngineError::InvalidAmount);
-            }
-            remaining_value = 0;
-            token_amount_needed
-        } else {
-            remaining_value -= balance_value;
-            balance
-        };
-
-        collateral.set(
-            idx,
-            CollateralAsset {
-                asset: asset.clone(),
-                amount: 0,
-            },
-        );
-
-        basket.push_back(CollateralAsset {
-            asset,
-            amount: seize_amount,
-        });
-    }
-    if remaining_value > 0 {
-        return Err(insufficient_collateral);
-    }
+    let basket = build_seizure_basket(&env, &vault, &oracle, &user, seized_value)?;
     settle(
         &env,
         SettlementContext {
@@ -402,6 +293,184 @@ pub fn liquidate(
         seized: seized_value,
         bonus,
     })
+}
+
+/// Preview the eligible repayment, borrow currency, route availability, and
+/// deterministic collateral seizure basket at the current ledger state.
+pub fn preview_liquidation(
+    env: Env,
+    user: Address,
+    max_repay_amount: i128,
+) -> Result<LiquidationBasketPreview, EngineError> {
+    if max_repay_amount <= 0 {
+        return Err(EngineError::InvalidAmount);
+    }
+
+    let vault_addr = storage::get_vault(&env).ok_or(EngineError::NotInitialized)?;
+    let pool_addr = storage::get_pool(&env).ok_or(EngineError::NotInitialized)?;
+    let oracle_addr = storage::get_oracle(&env).ok_or(EngineError::NotInitialized)?;
+
+    let vault = VaultClient::new(&env, &vault_addr);
+    let pool = PoolClient::new(&env, &pool_addr);
+    let oracle = OracleClient::new(&env, &oracle_addr);
+
+    let borrow_asset = match pool.try_get_borrow_asset() {
+        Ok(Ok(Some(asset))) => asset,
+        _ => return Err(EngineError::NotInitialized),
+    };
+
+    let (max_partial_repay, debt) =
+        calculate_partial_repayment_and_debt(env.clone(), user.clone())?;
+    let repay_amount = max_repay_amount.min(max_partial_repay);
+    let bonus = calculate_bonus(env.clone(), repay_amount)?;
+    let seized_value_quote = repay_amount
+        .checked_add(bonus)
+        .ok_or(EngineError::Overflow)?;
+
+    let collateral_out = build_seizure_basket(&env, &vault, &oracle, &user, seized_value_quote)?;
+
+    let engine_address = env.current_contract_address();
+    let engine_registered = matches!(
+        vault.try_get_liquidation_engine(),
+        Ok(Ok(Some(engine))) if engine == engine_address
+    );
+    let direct_available = engine_registered
+        && !vault.is_operation_paused(&VaultPauseFlag::Liquidation)
+        && !pool.is_operation_paused(&PoolPauseFlag::Repay);
+    let active_lot_id =
+        crate::auction::get_active_auction(env.clone(), user.clone()).map(|lot| lot.lot_id);
+
+    Ok(LiquidationBasketPreview {
+        user,
+        borrow_asset,
+        debt,
+        max_repay_amount: max_partial_repay,
+        repay_amount,
+        bonus,
+        seized_value_quote,
+        collateral_out,
+        direct_available,
+        active_lot_id,
+    })
+}
+
+/// Seize collateral starting from the user's largest-balance asset (ties
+/// broken by order in `get_position`), moving to the next asset whenever
+/// one balance is insufficient to cover the remaining seized value.
+fn build_seizure_basket(
+    env: &Env,
+    vault: &VaultClient<'_>,
+    oracle: &OracleClient<'_>,
+    user: &Address,
+    seized_value: i128,
+) -> Result<soroban_sdk::Vec<CollateralAsset>, EngineError> {
+    let mut remaining_value = seized_value;
+    let position = match vault.try_get_position(user) {
+        Ok(Ok(pos)) => pos,
+        _ => return Err(EngineError::NoPosition),
+    };
+    let mut collateral = position.collateral;
+    let len = collateral.len();
+    let mut basket = soroban_sdk::Vec::new(env);
+    let mut route_limited = false;
+    for i in 0..len {
+        let mut item = collateral.get_unchecked(i);
+        if item.amount > 0 && !storage::get_sale_policy(env, &item.asset).direct_enabled {
+            item.amount = 0;
+            collateral.set(i, item);
+            route_limited = true;
+        }
+    }
+    let insufficient_collateral = if route_limited {
+        EngineError::SaleRouteDisabled
+    } else {
+        EngineError::InvalidAmount
+    };
+
+    for _ in 0..len {
+        if remaining_value <= 0 {
+            break;
+        }
+
+        let mut best_idx: Option<u32> = None;
+        let mut best_amount: i128 = 0;
+        for i in 0..len {
+            let candidate = collateral.get_unchecked(i);
+            if candidate.amount > best_amount {
+                best_amount = candidate.amount;
+                best_idx = Some(i);
+            }
+        }
+
+        let idx = best_idx.ok_or(insufficient_collateral)?;
+        let candidate = collateral.get_unchecked(idx);
+        let asset = candidate.asset.clone();
+        let balance = candidate.amount;
+
+        let asset_config = match vault.try_get_asset_config(&asset) {
+            Ok(Ok(config)) => config,
+            _ => return Err(EngineError::NoPosition),
+        };
+        let price_data = match oracle.try_get_price_or_fail(&asset) {
+            Ok(Ok(pd)) => pd,
+            _ => return Err(EngineError::InvalidAmount),
+        };
+
+        let balance_value = shared::valuation::quote_value(
+            env,
+            balance,
+            price_data.price,
+            asset_config.token_decimals,
+            asset_config.oracle_price_decimals,
+        )
+        .map_err(|_| EngineError::Overflow)?;
+        let seize_amount = if balance_value >= remaining_value {
+            let token_amount_needed = shared::valuation::tokens_for_quote(
+                env,
+                remaining_value,
+                price_data.price,
+                asset_config.token_decimals,
+                asset_config.oracle_price_decimals,
+            )
+            .map_err(|_| EngineError::Overflow)?;
+            // An indivisible token unit may be worth much more than the
+            // entire quoted payment. Reject a ceiling conversion that would
+            // take even one additional whole quote base unit from the user.
+            let actual = shared::valuation::quote_value(
+                env,
+                token_amount_needed,
+                price_data.price,
+                asset_config.token_decimals,
+                asset_config.oracle_price_decimals,
+            )
+            .map_err(|_| EngineError::Overflow)?;
+            if actual > remaining_value {
+                return Err(EngineError::InvalidAmount);
+            }
+            remaining_value = 0;
+            token_amount_needed
+        } else {
+            remaining_value -= balance_value;
+            balance
+        };
+
+        collateral.set(
+            idx,
+            CollateralAsset {
+                asset: asset.clone(),
+                amount: 0,
+            },
+        );
+
+        basket.push_back(CollateralAsset {
+            asset,
+            amount: seize_amount,
+        });
+    }
+    if remaining_value > 0 {
+        return Err(insufficient_collateral);
+    }
+    Ok(basket)
 }
 
 pub fn is_liquidatable(env: Env, user: Address) -> Result<bool, EngineError> {
