@@ -172,6 +172,36 @@ flowchart TD
 
 SoroSwap’s SDK can discover quotes and build transactions. For issue #897, demonstrate that the selected path is callable within one Soroban transaction on the intended network and record the router version, asset IDs, ledger, and simulated balance changes. Blend provides a reference for descending-price auctions and partial fills; its liability-transfer model differs from this project’s requirement to receive USDC at settlement. [Soroswap SDK](https://github.com/soroswap/sdk) · [Blend auction mechanics](https://docs.blend.capital/users/auctions)
 
+### Soroswap route verification (#897)
+
+- **Callable router ABI (primary source — `soroswap/core` `SoroswapRouter`):**
+  ```rust
+  fn swap_exact_tokens_for_tokens(
+      env: Env,
+      amount_in: i128,
+      amount_out_min: i128,
+      path: Vec<Address>,
+      to: Address,
+      deadline: u64,
+  ) -> Vec<i128>;
+  ```
+- **Network deployment:** Official Testnet contract IDs are published in [`soroswap/core/public/testnet.contracts.json`](https://github.com/soroswap/core/blob/main/public/testnet.contracts.json) (e.g., `router`: `CCJUD55AG6W5HAI5LRVNKAE5WDP5XGZBUDS5WNTIVDU7O264UZZE7BRD`; always re-verify after Testnet resets). Because CI and offline sandboxes have no public Testnet RPC or quote API, [test_soroswap_route.rs](../contracts/liquidation-engine/src/tests/test_soroswap_route.rs) reproduces the exact `SoroswapRouter` ABI against a pinned local router and real SAC tokens.
+- **Off-chain discovery vs. on-chain execution:** `@soroswap/sdk` / aggregator quotes are **off-chain and advisory** (they may propose split routes or stale prices). On-chain execution in #899 must call **only** a governance-pinned router with `path[0] == seized_collateral`, `path[last] == borrow_asset` (USDC), `to == Engine`, `amount_in <= max_input`, `actual_out >= amount_out_min >= repay`, and `env.ledger().timestamp() <= deadline`.
+- **Transfer authorization and deadline semantics:** The caller/recipient (`to`) authorizes the `path[0]` transfer into the router/pair; `deadline` is a `u64` ledger timestamp in seconds, and any execution with `now > deadline` reverts atomically.
+- **Reproducible local router simulation (`cargo test --locked -p liquidation-engine tests::test_soroswap_route`):**
+  - Ledger timestamp: `1_000`, `deadline = 1_600`, `amount_in = 432_000_000` (`43.2000000` RWA), `amount_out_min = 400_000_000` (`40.0000000` USDC):
+    - **1-hop (`RWA -> USDC`, 0.3% fee):** `amounts = [432_000_000, 430_704_000]` (`43.0704000` USDC delivered).
+    - **2-hop (`RWA -> XLM -> USDC`, 0.3% fee/hop):** `amounts = [432_000_000, 430_704_000, 429_411_888]` (`42.9411888` USDC delivered).
+- **Unsupported route shapes (rejected atomically with zero balance change):**
+  1. Expired deadline (`now > deadline`)
+  2. Slippage breach (`actual_out < amount_out_min`)
+  3. Empty or single-asset path (`path.len() < 2`)
+  4. Cyclic or duplicate-asset path (e.g., `RWA -> USDC -> RWA`)
+  5. Unconfigured or missing intermediate pool hop
+  6. Split / multi-path aggregator routes (not representable as a single `swap_exact_tokens_for_tokens` call)
+  7. Wrong output asset (`path.last() != borrow_asset`) or wrong recipient (`to != Engine`)
+  8. Issuer-restricted (`AUTH_REQUIRED`) or fee-on-transfer tokens where the router/pair lacks authorization or cannot deliver exact `actual_out`
+
 ---
 
 ## Custody and funding architecture
