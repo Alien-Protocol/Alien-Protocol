@@ -4,7 +4,7 @@ The engine is the settlement layer. It monitors position health, solves how much
 
 ## How it works
 
-See the [RWA liquidation contributor guide](../liquidations.md#sample-sale-calls) for sample requests, responses and balance reconciliations.
+See the [operator and integration guide](../liquidations.md#operator-and-integration-guide-released-abi) for configuration, issuer eligibility and tested settlement examples, and [sample sale calls](../liquidations.md#sample-sale-calls) for request, response and balance details.
 
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"background": "#0B1020", "fontFamily": "Inter, ui-sans-serif, system-ui", "lineColor": "#A78BFA", "textColor": "#F8FAFC"}}}%%

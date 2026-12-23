@@ -116,7 +116,7 @@ Prices are scaled to vault precision. A read fails closed if the timestamp excee
 
 ## Liquidation Engine
 
-Checks position health and settles unhealthy positions atomically across a shared `Vault` and `Pool` boundary. Today the deployed engine supports `liquidate(liquidator, user, max_repay_amount)`. The Issue #891 design extends this engine with three coexisting execution routes—**Protected Direct Buy**, **Soroswap Execution**, and **Dutch Auction**—all settling against the same live debt and collateral. For the full economic specification, worked examples, and state transition table, see the [RWA liquidation specification](liquidations.md).
+Checks position health and settles unhealthy positions atomically across a shared `Vault` and `Pool` boundary. The released engine supports **direct buy** (`liquidate`) and **Dutch auction** (`open_auction`, `preview_auction_fill`, `bid_auction`, `close_lot`, `get_sale_status`), while Issue #891 also specifies future **Protected Direct Buy** (#896) and **Soroswap Execution** (#899) routes—all settling against the same live debt and collateral. For tested operator instructions, quote discovery, issuer eligibility, and sample events, see the [RWA liquidation operator guide and specification](liquidations.md).
 
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"background": "#0B1020", "lineColor": "#A78BFA", "textColor": "#F8FAFC"}}}%%
@@ -146,7 +146,7 @@ sequenceDiagram
 - **Soroswap Execution:** No external buyer fronts USDC. `Engine` seizes the capped collateral basket from `Vault`, swaps it on the pinned Soroswap router (`recipient = Engine`, enforcing `actual_out >= min_out >= repay` and expiry), authorizes `Pool.repay_for(engine, user, borrow_asset, repay)` once, and transfers any `surplus = actual_out - repay` to the borrower (minus any configured executor reward, `0` bps by default). If any leg fails, the entire Soroban transaction rolls back.
 - **Dutch Auction:** Opening or expiring a lot moves **no funds and no collateral**—collateral stays in `Vault` and the borrower remains free to cure via `Pool.repay` or `Vault.deposit`. When an eligible bidder accepts the live descending price (partial or full fill), the bidder fronts USDC directly to `Pool` via `repay_for` and receives the purchased collateral slice from `Vault` through `Engine`.
 
-**Implemented entry points:** `liquidate` · `is_liquidatable` · `calculate_partial_repayment` · `calculate_bonus`
+**Implemented entry points:** `liquidate` · `is_liquidatable` · `calculate_partial_repayment` · `calculate_bonus` · `open_auction` · `preview_auction_fill` · `bid_auction` · `close_lot` · `get_sale_status` · `get_auction_lot` · `get_active_auction` · `get_auction_price_bps` · `bump_auction_ttl`
 
 Targets health factor of 11 000 bps after settlement. Full liquidation permitted when partial leaves dust. A failed transfer rolls back the entire sequence.
 
