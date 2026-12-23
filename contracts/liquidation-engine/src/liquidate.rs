@@ -362,7 +362,6 @@ pub fn liquidate(
         },
         &basket,
     )?;
-
     crate::auction::reconcile_after_sale(&env, &user, repay, debt_before - repay)?;
     events::SaleSettled {
         borrower: user.clone(),
