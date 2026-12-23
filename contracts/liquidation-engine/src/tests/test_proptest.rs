@@ -223,7 +223,9 @@ impl PtMockPoolContract {
     }
 
     pub fn set_debt(env: Env, user: Address, debt: i128) {
-        env.storage().persistent().set(&PtPoolKey::Debt(user), &debt);
+        env.storage()
+            .persistent()
+            .set(&PtPoolKey::Debt(user), &debt);
     }
 
     pub fn set_operation_paused(env: Env, operation: PoolPauseFlag, paused: bool) {
@@ -364,7 +366,7 @@ const PT_LIQUIDATOR_FUNDS: i128 = 1_000_000_000_000;
 #[derive(Clone, Debug)]
 struct PtModel {
     debt: i128,
-    collateral: i128,   // vault-held collateral tokens (== quote value, 1:1)
+    collateral: i128, // vault-held collateral tokens (== quote value, 1:1)
     liq_collateral: i128,
     liq_borrow: i128,
     collateral_value: i128,
@@ -592,7 +594,10 @@ fn prop_conservation_and_rounding_across_fills() {
                 PtOp::Liquidate(max_repay) => {
                     // Only attempt a fill when the model says the position is
                     // liquidatable and there is collateral to seize.
-                    if !model.liquidatable() || model.collateral == 0 || model.debt > model.collateral {
+                    if !model.liquidatable()
+                        || model.collateral == 0
+                        || model.debt > model.collateral
+                    {
                         continue;
                     }
 
@@ -601,8 +606,7 @@ fn prop_conservation_and_rounding_across_fills() {
                             // Invariant 3: bounded rounding — bonus within
                             // [floor, ceil] of the exact 8% value.
                             let bonus = result.bonus;
-                            let exact_num =
-                                result.repaid * shared::LIQUIDATION_BONUS_BPS as i128;
+                            let exact_num = result.repaid * shared::LIQUIDATION_BONUS_BPS as i128;
                             let floor = exact_num / shared::BPS_DENOMINATOR;
                             let ceil = if exact_num % shared::BPS_DENOMINATOR == 0 {
                                 floor
@@ -644,11 +648,13 @@ fn prop_conservation_and_rounding_across_fills() {
                             ctx.vault.set_collateral_value(&ctx.user, &model.collateral);
                             ctx.vault.set_position(&Position {
                                 user: ctx.user.clone(),
-                                collateral: soroban_sdk::vec![&ctx.env,
+                                collateral: soroban_sdk::vec![
+                                    &ctx.env,
                                     CollateralAsset {
                                         asset: ctx.collateral_asset.clone(),
                                         amount: model.collateral,
-                                    }],
+                                    }
+                                ],
                             });
                             let hf = if model.debt == 0 {
                                 i128::MAX
@@ -734,7 +740,7 @@ fn prop_conservation_and_rounding_across_fills() {
 #[test]
 fn prop_bonus_bounded_rounding_across_fills() {
     let env = Env::default();
-    let mut rng = PtRng::new(0x906_BONUS);
+    let mut rng = PtRng::new(0x906_B005);
     for _ in 0..3_000 {
         let repaid = 1 + rng.below_i128(1_000_000_000_000);
         let bonus = calculate_bonus(env.clone(), repaid).unwrap();

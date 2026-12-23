@@ -270,7 +270,7 @@ mod tests {
         // the exact value by more than one unit (the ceiling favours the
         // liquidator by at most 1 base unit).
         let env = Env::default();
-        let mut rng = Rng::new(0xBONUS);
+        let mut rng = Rng::new(0xB0005);
         for _ in 0..2_000 {
             let repaid = 1 + rng.below(1_000_000_000) as i128;
             let bonus = calculate_bonus(env.clone(), repaid).unwrap();
@@ -293,7 +293,7 @@ mod tests {
     fn prop_conservation_seized_equals_repaid_plus_bonus() {
         // For every fill, seized = repaid + bonus exactly (no token creation).
         let env = Env::default();
-        let mut rng = Rng::new(0xCONSERVE);
+        let mut rng = Rng::new(0xC0005);
         for _ in 0..2_000 {
             let repaid = 1 + rng.below(1_000_000_000) as i128;
             let bonus = calculate_bonus(env.clone(), repaid).unwrap();
@@ -312,7 +312,7 @@ mod tests {
         // integer division truncates toward zero (floor for positives), the
         // computed post-HF must never overstate the true ratio: it must be <=
         // the real-valued post-HF, i.e. the engine is conservative.
-        let mut rng = Rng::new(0xHF);
+        let mut rng = Rng::new(0xFF);
         for _ in 0..2_000 {
             let collateral = 1 + rng.below(1_000_000) as i128;
             let debt = 1 + rng.below(1_000_000) as i128;
