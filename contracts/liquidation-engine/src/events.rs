@@ -52,6 +52,14 @@ pub struct OracleUpdated {
 
 #[contractevent]
 #[derive(Clone, Debug, PartialEq)]
+pub struct SalePolicyUpdated {
+    #[topic]
+    pub asset: Address,
+    pub policy: crate::types::SalePolicy,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AuctionOpened {
     #[topic]
     pub borrower: Address,

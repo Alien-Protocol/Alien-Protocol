@@ -3,8 +3,8 @@ use soroban_sdk::{contract, contractimpl, Address, Env};
 
 use errors::EngineError;
 pub use types::{
-    AuctionBid, AuctionFillQuote, AuctionLot, AuctionStatus, LiquidationResult, SaleRoute,
-    SaleStatus,
+    AuctionBid, AuctionFillQuote, AuctionLot, AuctionParams, AuctionStatus, LiquidationResult,
+    SalePolicy, SaleRoute, SaleStatus,
 };
 
 #[contract]
@@ -40,6 +40,18 @@ impl LiquidationContract {
 
     pub fn set_oracle(env: Env, oracle: Address) -> Result<(), EngineError> {
         admin::set_oracle(env, oracle)
+    }
+
+    pub fn set_sale_policy(
+        env: Env,
+        asset: Address,
+        policy: SalePolicy,
+    ) -> Result<(), EngineError> {
+        admin::set_sale_policy(env, asset, policy)
+    }
+
+    pub fn get_sale_policy(env: Env, asset: Address) -> SalePolicy {
+        storage::get_sale_policy(&env, &asset)
     }
 
     pub fn get_admin(env: Env) -> Option<Address> {
