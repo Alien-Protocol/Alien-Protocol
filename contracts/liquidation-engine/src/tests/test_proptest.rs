@@ -76,3 +76,75 @@ fn prop_non_positive_repay_rejected() {
         );
     }
 }
+
+#[test]
+fn prop_auction_price_monotonically_non_increasing_within_bounds() {
+    use crate::auction::{calculate_auction_price_bps, seized_quote_for_repay};
+    use crate::types::AuctionParams;
+
+    let param_sets = [
+        AuctionParams {
+            duration_secs: 3_600,
+            start_price_bps: 10_000,
+            price_floor_bps: 8_000,
+            max_discount_bps: 2_000,
+            executor_reward_bps: 0,
+        },
+        AuctionParams {
+            duration_secs: 300,
+            start_price_bps: 11_000,
+            price_floor_bps: 5_000,
+            max_discount_bps: 5_000,
+            executor_reward_bps: 100,
+        },
+        AuctionParams {
+            duration_secs: 86_400,
+            start_price_bps: 10_250,
+            price_floor_bps: 9_000,
+            max_discount_bps: 1_000,
+            executor_reward_bps: 0,
+        },
+    ];
+
+    for params in param_sets {
+        let started_at: u64 = 5_000;
+        let expires_at = started_at + params.duration_secs;
+        let step = (params.duration_secs / 60).max(1);
+
+        let mut prev_bps = params.start_price_bps;
+        let mut prev_quote = 0i128;
+        let mut t = started_at;
+        while t < expires_at {
+            let bps = calculate_auction_price_bps(&params, started_at, expires_at, t).unwrap();
+            assert!(
+                bps >= params.price_floor_bps && bps <= params.start_price_bps,
+                "price_bps={bps} outside [{}, {}] at t={t}",
+                params.price_floor_bps,
+                params.start_price_bps
+            );
+            assert!(
+                bps <= prev_bps,
+                "price increased from {prev_bps} to {bps} at t={t}"
+            );
+
+            let quote = seized_quote_for_repay(100_000_000, bps).unwrap();
+            assert!(
+                quote >= prev_quote,
+                "seized quote decreased from {prev_quote} to {quote} as auction progressed"
+            );
+
+            prev_bps = bps;
+            prev_quote = quote;
+            t = t.saturating_add(step);
+        }
+
+        // Verify the final active timestamp and exact expiry cutoff.
+        let final_bps =
+            calculate_auction_price_bps(&params, started_at, expires_at, expires_at - 1).unwrap();
+        assert!(final_bps >= params.price_floor_bps && final_bps <= prev_bps);
+        assert_eq!(
+            calculate_auction_price_bps(&params, started_at, expires_at, expires_at),
+            Err(EngineError::AuctionExpired)
+        );
+    }
+}

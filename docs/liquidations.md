@@ -387,3 +387,28 @@ Use the suggested branch for your issue. Follow the prerequisites in the issue b
 | [#908](https://github.com/Alien-Protocol/Alien-Protocol/issues/908) | reconcile lender withdrawals after RWA sales | `test/908-lender-recovery` |
 | [#909](https://github.com/Alien-Protocol/Alien-Protocol/issues/909) | exercise liquidation routes against release WASM | `ci/909-liquidation-wasm` |
 | [#910](https://github.com/Alien-Protocol/Alien-Protocol/issues/910) | publish tested integration and operator instructions | `docs/910-operator-guide` |
+
+## Implemented issuer restriction coverage (#905)
+
+The native and release-WASM engine integration fixtures use real Stellar Asset
+Contracts with `AUTH_REQUIRED` and `AUTH_REVOCABLE`, exercising legacy direct
+purchases and auction bids. Permitted holders settle; missing buyer approval,
+revoked engine/buyer authorization, frozen vault balances, and a frozen funded
+USDC payer reject atomically. Mixed baskets deliberately reject the final
+collateral delivery after the first asset has moved. Tests compare borrower debt,
+position, pool supply/borrowed totals, participant token balances and lot records,
+then authorize the recipient and retry successfully. A rejected final repayment
+also rolls back both collateral deliveries and successful settlement events.
+
+An issuer must permit every actual custody hop (`Vault -> Engine -> Buyer`) and
+USDC payment (`Buyer -> Pool`). The engine cannot override trustlines, freezes,
+allowlists, or clawback policy. Configurations that forbid transient engine custody,
+forbid the funded buyer, require off-chain approval not represented on-chain, or
+apply transfer fees incompatible with exact pool receipt are unsupported. Issuers
+can revoke eligibility after preview, so transaction success is authoritative.
+
+Soroswap router/DEX recipient restrictions remain blocked on executable swap
+settlement (#899); the adapter alone is not an end-to-end sale route. These tests
+must be extended to router, DEX, engine proceeds and borrower surplus recipients
+when that route lands. Protected-direct-buy-specific limits likewise remain owned
+by #896. See [implemented auction APIs and event accounting](contracts/liquidation-engine.md#auction-settlement-and-status).

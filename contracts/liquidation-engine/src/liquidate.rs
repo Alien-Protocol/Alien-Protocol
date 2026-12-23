@@ -49,6 +49,7 @@ pub trait Vault {
     fn get_health_factor(env: Env, user: Address) -> i128;
     fn get_collateral_value(env: Env, user: Address) -> i128;
     fn get_position(env: Env, user: Address) -> shared::Position;
+    fn get_position_balance(env: Env, user: Address, asset: Address) -> i128;
     fn get_asset_config(env: Env, asset: Address) -> shared::AssetConfig;
     fn get_liquidation_engine(env: Env) -> Option<Address>;
     fn is_operation_paused(env: Env, operation: VaultPauseFlag) -> bool;
@@ -87,19 +88,19 @@ fn require_balance_delta(
     Ok(())
 }
 
-struct SettlementContext<'a> {
-    payer: &'a Address,
-    collateral_recipient: &'a Address,
-    user: &'a Address,
-    pool_addr: &'a Address,
-    oracle_addr: &'a Address,
-    borrow_asset: &'a Address,
-    repay: i128,
-    debt_before: i128,
-    payer_already_authorized: bool,
+pub(crate) struct SettlementContext<'a> {
+    pub(crate) payer: &'a Address,
+    pub(crate) collateral_recipient: &'a Address,
+    pub(crate) user: &'a Address,
+    pub(crate) pool_addr: &'a Address,
+    pub(crate) oracle_addr: &'a Address,
+    pub(crate) borrow_asset: &'a Address,
+    pub(crate) repay: i128,
+    pub(crate) debt_before: i128,
+    pub(crate) payer_already_authorized: bool,
 }
 
-fn settle(
+pub(crate) fn settle(
     env: &Env,
     context: SettlementContext<'_>,
     basket: &soroban_sdk::Vec<CollateralAsset>,
@@ -231,8 +232,12 @@ pub fn liquidate(
         return Err(EngineError::Unauthorized);
     }
 
-    if !is_liquidatable(env.clone(), user.clone())? {
-        return Err(EngineError::NotLiquidatable);
+    // The repayment solver below validates live health. Avoid repeating the
+    // vault/oracle traversal here, which can exhaust WASM memory for baskets.
+    match pool.try_get_user_debt(&user) {
+        Ok(Ok(0)) => return Err(EngineError::NotLiquidatable),
+        Ok(Ok(_)) => {}
+        _ => return Err(EngineError::RiskUnavailable),
     }
 
     let (max_partial_repay, debt_before) =
@@ -357,6 +362,16 @@ pub fn liquidate(
         },
         &basket,
     )?;
+    crate::auction::reconcile_after_sale(&env, &user, repay, debt_before - repay)?;
+    events::SaleSettled {
+        borrower: user.clone(),
+        payer: liquidator.clone(),
+        route: crate::types::SaleRoute::Direct,
+        lot_id: None,
+        collateral: basket,
+        repaid: repay,
+    }
+    .publish(&env);
 
     events::Liquidated {
         user: user.clone(),

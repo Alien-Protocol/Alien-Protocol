@@ -1,4 +1,5 @@
-use soroban_sdk::{contracttype, Address};
+use shared::CollateralAsset;
+use soroban_sdk::{contracttype, Address, Vec};
 
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -7,6 +8,23 @@ pub enum DataKey {
     Vault,
     Pool,
     Oracle,
+    /// Monotonic counter for stable Dutch auction lot identifiers.
+    NextLotId,
+    /// Persisted Dutch auction lot record keyed by stable `lot_id`.
+    Lot(u64),
+    /// Active Dutch auction `lot_id` pointer keyed by borrower address.
+    ActiveLot(Address),
+    /// Monotonic per-borrower lot version counter (never resets).
+    LotVersion(Address),
+    /// Market `(vault, pool)` binding for a persisted lot keyed by `lot_id`.
+    LotMarket(u64),
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LotMarket {
+    pub vault: Address,
+    pub pool: Address,
 }
 
 #[contracttype]
@@ -16,4 +34,75 @@ pub struct LiquidationResult {
     pub repaid: i128,
     pub seized: i128,
     pub bonus: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuctionStatus {
+    Open,
+    Filled,
+    Expired,
+    Cured,
+    Superseded,
+    Exhausted,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuctionParams {
+    pub duration_secs: u64,
+    pub start_price_bps: u32,
+    pub price_floor_bps: u32,
+    pub max_discount_bps: u32,
+    pub executor_reward_bps: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuctionLot {
+    pub lot_id: u64,
+    pub version: u64,
+    pub borrower: Address,
+    pub basket: Vec<CollateralAsset>,
+    pub remaining_repay: i128,
+    pub params: AuctionParams,
+    pub started_at: u64,
+    pub expires_at: u64,
+    pub status: AuctionStatus,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuctionFillQuote {
+    pub lot_id: u64,
+    pub lot_version: u64,
+    pub price_bps: u32,
+    pub repay_amount: i128,
+    pub seized_value_quote: i128,
+    pub collateral_out: Vec<CollateralAsset>,
+    pub remaining_repay_after: i128,
+}
+
+/// Buyer-signed limits; stale versions must be previewed again.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuctionBid {
+    pub expected_version: u64,
+    pub max_payment: i128,
+    pub min_collateral_out: Vec<CollateralAsset>,
+    pub deadline: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaleRoute {
+    Direct,
+    Auction,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaleStatus {
+    pub lot: AuctionLot,
+    pub outstanding_debt: i128,
 }
