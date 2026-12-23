@@ -1,8 +1,11 @@
-use soroban_sdk::{Address, Env};
+use soroban_sdk::{Address, Env, Executable};
 
 use crate::errors::EngineError;
-use crate::events::{AdminChanged, Initialized, OracleUpdated, PoolUpdated, VaultUpdated};
+use crate::events::{
+    AdminChanged, Initialized, OracleUpdated, PoolUpdated, SalePolicyUpdated, VaultUpdated,
+};
 use crate::storage;
+use crate::types::SalePolicy;
 
 fn assert_distinct(candidate: &Address, others: &[Option<Address>]) -> Result<(), EngineError> {
     if others.iter().any(|other| other.as_ref() == Some(candidate)) {
@@ -155,5 +158,31 @@ pub fn set_oracle(env: Env, oracle: Address) -> Result<(), EngineError> {
     }
     .publish(&env);
 
+    Ok(())
+}
+
+pub fn set_sale_policy(env: Env, asset: Address, policy: SalePolicy) -> Result<(), EngineError> {
+    let admin = storage::get_admin(&env).ok_or(EngineError::NotInitialized)?;
+    admin.require_auth();
+
+    crate::auction::validate_auction_params(&policy.auction)?;
+    if let Some(router) = &policy.soroswap_router {
+        assert_distinct(
+            router,
+            &[
+                Some(asset.clone()),
+                Some(env.current_contract_address()),
+                storage::get_vault(&env),
+                storage::get_pool(&env),
+                storage::get_oracle(&env),
+            ],
+        )?;
+        if !matches!(router.executable(), Some(Executable::Wasm(_))) {
+            return Err(EngineError::InvalidAddress);
+        }
+    }
+
+    storage::set_sale_policy(&env, &asset, &policy);
+    SalePolicyUpdated { asset, policy }.publish(&env);
     Ok(())
 }

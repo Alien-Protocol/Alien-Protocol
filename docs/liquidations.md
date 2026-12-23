@@ -9,7 +9,7 @@ The lending pool recovers a loan when it receives the configured borrow asset (U
 
 ### 1. Configuration and wiring
 
-Deploy and initialize the four core contracts in order: **Oracle → Vault → Pool → Engine** (see [deployment guide](deployment.md) and [Caatinga workflow](../caatinga/README.md)).
+Deploy the four core contracts first so their addresses are known, then initialize **Oracle → Vault → Pool → Engine** (see [deployment guide](deployment.md) and [Caatinga workflow](../caatinga/README.md)).
 
 1. **Initialize contracts:**
    - `Oracle.initialize(admin, staleness_threshold, providers)` (default staleness `3_600` s).
@@ -18,8 +18,9 @@ Deploy and initialize the four core contracts in order: **Oracle → Vault → P
    - `Engine.initialize(admin, vault, pool, oracle)`.
 2. **Configure assets and prices:**
    - Publish a fresh price (`Oracle.set_price` or configured RedStone/Reflector feed) before adding collateral.
-   - Register each RWA collateral token on `Vault.add_supported_asset(asset, AssetConfig)` with token `decimals` (`7`), `oracle_decimals` (`7`), `max_ltv_bps` (`7_000` default), and `liquidation_threshold_bps` (`8_000` default).
+   - Register each RWA collateral token on `Vault.add_supported_asset(asset, AssetConfig)` with `token_decimals` (`7`), `oracle_price_decimals` (`7`), `max_ltv_bps` (`7_000` default), and `liquidation_threshold_bps` (`8_000` default).
 3. **Released economic constants and auction policy defaults:**
+   - Read `Engine.get_sale_policy(asset)` for each collateral asset. The admin can call `Engine.set_sale_policy(asset, SalePolicy)` to configure `direct_enabled`, `auction_enabled`, auction parameters and an optional `soroswap_router`. Defaults apply only when no policy is stored; router approval does not itself enable the planned swap entry point.
    - `HEALTHY_HF_BPS = 10_000` (1.00×), `TARGET_HF_BPS = 11_000` (1.10×), `CLOSE_FACTOR_BPS = 5_000` (50%), `LIQUIDATION_BONUS_BPS = 800` (8%), `MIN_REMAINING_DEBT = 10_000_000` (`1.0000000` USDC).
    - Dutch auction defaults (`default_auction_params()`): `duration_secs = 3_600` (allowed `300..=86_400`), `start_price_bps = 10_000` (allowed `10_000..=11_000`), `price_floor_bps = 8_000`, `max_discount_bps = 2_000` (allowed `0..=5_000`), `executor_reward_bps = 0` (allowed `0..=500`), `MAX_LOT_BASKET_ASSETS = 16`.
 4. **Pause controls and TTL maintenance:**
@@ -31,7 +32,7 @@ Deploy and initialize the four core contracts in order: **Oracle → Vault → P
 The protocol strictly separates **how the lending pool recovers USDC** from **how a liquidator monetizes seized RWA collateral**:
 
 - **How the Pool receives USDC:** Every implemented settlement (`liquidate` and `bid_auction`) pulls the borrow asset (**USDC**) directly from the buyer/bidder into `Pool` via `Pool.repay_for(payer, borrower, borrow_asset, repay)`. `Pool` credits accrued interest first (increasing lender share value pro rata) and reduces principal second, immediately increasing `Pool.get_available_liquidity()` (`total_supply - total_borrowed`) so lenders can redeem via `Pool.withdraw_liquidity`. `Pool` never receives, holds, or sells RWA collateral.
-- **How a liquidator resells collateral:** `Vault.seize_batch` transfers the seized RWA tokens `Vault -> Engine -> Buyer` in the same atomic transaction. `Engine` ends every transaction with **zero USDC** and **zero RWA tokens**. After settlement, the buyer owns the RWA tokens outright and can hold them to maturity, redeem them with the RWA issuer, or resell them on an external DEX/OTC venue (such as Soroswap) independently of the lending pool. *(An atomic on-chain `liquidate_via_soroswap` route is specified for #899 below, but is not yet in the released ABI.)*
+- **How a liquidator resells collateral:** `Vault.seize_batch` transfers the seized RWA tokens `Vault -> Engine -> Buyer` in the same atomic transaction. `Engine` retains none of the tokens moved by a successful direct or auction settlement; any pre-existing balance is outside that settlement. After settlement, the buyer owns the RWA tokens outright and can hold them to maturity, redeem them with the RWA issuer, or resell them on an external DEX/OTC venue (such as Soroswap) independently of the lending pool. *(An atomic on-chain `liquidate_via_soroswap` route is specified for #899 below, but is not yet in the released ABI.)*
 
 ### 3. Issuer eligibility (regulated RWA / SAC tokens)
 
@@ -58,7 +59,7 @@ For Stellar Asset Contracts (SACs) with `AUTH_REQUIRED` and `AUTH_REVOCABLE` fla
 
 ### 5. Direct buys, expiry, and unsold debt
 
-- **Direct buys (`liquidate`):** Anyone with USDC can call `Engine.liquidate(liquidator, user, max_repay_amount)` at any time the position is liquidatable—before an auction opens, while an auction is open (which reconciles the active lot's basket and bumps `lot.version`), or after an auction expires. Returns `LiquidationResult { user, repaid, seized, bonus }`.
+- **Direct buys (`liquidate`):** A funded eligible buyer distinct from the borrower can call `Engine.liquidate(liquidator, user, max_repay_amount)` when the position is liquidatable, enough collateral permits direct sales to cover the requested basket, and the dependencies are unpaused—before an auction opens, while an auction is open (which reconciles the active lot's basket and bumps `lot.version`), or after an auction expires. Returns `LiquidationResult { user, repaid, seized, bonus }`.
 - **Expiry (`now >= expires_at`):** `get_sale_status(lot_id)` immediately reports `AuctionStatus::Expired` once `now >= expires_at`. Calling `Engine.close_lot(lot_id)` persists the terminal status (`Expired`, `Cured`, `Superseded`, `Exhausted`, or `Filled`) with **zero fund movement** and is idempotent.
 - **Unsold debt and shortfall:** If an auction expires with zero bids or finishes `Exhausted` (collateral depleted below debt), `SaleStatus.outstanding_debt` and `Pool.get_user_debt(user)` keep the unpaid principal and interest live. Unpaid principal reduces `Pool.get_available_liquidity()` (`total_supply - total_borrowed`) until repaid or recovered. Operators can immediately fall back to `liquidate` or call `open_auction(user)` to open a fresh `lot_id` against the live position.
 
@@ -66,11 +67,11 @@ For Stellar Asset Contracts (SACs) with `AUTH_REQUIRED` and `AUTH_REVOCABLE` fla
 
 #### Run the local native and release-WASM fixtures
 
-Build the `collateral-vault` WASM fixture first (required by upgrade tests), then run the `liquidation-engine` suite, or build all release WASMs and run the integration suite against compiled WASM artifacts:
+Build the `collateral-vault` and `oracle-adapter` WASM fixtures first (required by upgrade tests), then run the `liquidation-engine` suite, or build all release WASMs and run the integration suite against compiled WASM artifacts:
 
 ```bash
 # 1. Native test suite (includes all liquidation-engine unit + integration tests)
-cargo build --locked -p collateral-vault --target wasm32v1-none --release
+cargo build --locked -p collateral-vault -p oracle-adapter --target wasm32v1-none --release
 cargo test --locked -p liquidation-engine
 
 # 2. Release-WASM integration suite (exercises real compiled .wasm contracts)
@@ -79,7 +80,7 @@ make test-wasm
 
 #### Stellar CLI examples (released ABI)
 
-Set `ENGINE`, `VAULT`, `POOL`, `USER`, `BUYER`, and `LOT_ID` from your deployment (`caatinga/caatinga.artifacts.json` on Testnet):
+Set `ENGINE`, `VAULT`, `POOL`, `USER`, `BUYER`, and `LOT_ID` from your deployment (`caatinga/caatinga.artifacts.json` on Testnet). Use account addresses for contract arguments and a configured signing identity as the CLI source. Verify the deployed ABI before invoking these commands. Set `BID_TERMS_JSON` from a fresh preview: copy its `lot_version` into `expected_version`, set your `max_payment` and per-asset `min_collateral_out`, and use a future ledger timestamp as `deadline` before the lot expires. Re-preview after any competing fill; never reuse the historical sample values below.
 
 ```bash
 # Quote discovery
@@ -94,7 +95,7 @@ stellar contract invoke --id "$ENGINE" --source "$BUYER" --network testnet -- op
 stellar contract invoke --id "$ENGINE" --network testnet -- preview_auction_fill --lot_id "$LOT_ID" --max_repay_amount 1000000000
 stellar contract invoke --id "$ENGINE" --source "$BUYER" --network testnet -- bid_auction \
   --buyer "$BUYER" --lot_id "$LOT_ID" \
-  --terms '{"expected_version":1,"max_payment":"1000000000","min_collateral_out":[{"asset":"'"$RWA"'","amount":"1000000000"}],"deadline":1735000000}'
+  --terms "$BID_TERMS_JSON"
 
 # Direct buy (available before, during, or after auction expiry)
 stellar contract invoke --id "$ENGINE" --source "$BUYER" --network testnet -- liquidate \
@@ -144,7 +145,7 @@ The assertions below are verified in [test_engine_integration.rs](../contracts/l
 
 ## Overview and routes
 
-Issue #891 defines the multi-route liquidation design and economic specification. Preserve the existing direct purchase (`liquidate`). Add a **protected direct-buy** entry point (`direct_buy`), a **Soroswap route** (`liquidate_via_soroswap`) for baskets with executable DEX liquidity, and a **Dutch auction** (`open_auction` / `bid_auction` / `close_lot`) for illiquid baskets that need price discovery. All routes settle against the same live `Pool` debt and `Vault` collateral without locking the borrower out of curing.
+Issue #891 defines the multi-route liquidation design and economic specification. The engine supports the legacy direct purchase and Dutch auction. The protected direct buy and Soroswap interfaces are specified for follow-up implementation. All routes settle against the same live `Pool` debt and `Vault` collateral while preserving borrower cure. See the [entry points, units, authorization and typed errors](contracts/liquidation-engine.md#units-identifiers-and-deadlines).
 
 ```mermaid
 flowchart TD
@@ -165,9 +166,9 @@ flowchart TD
 | Route | Status | Who fronts USDC | Terms enforced on chain |
 | --- | --- | --- | --- |
 | Legacy direct buy (`liquidate`) | Implemented | Liquidator authorizes `Pool.repay_for` to pull `repay`. Liquidator receives seized basket (+ 8% bonus). | Live eligibility, close factor / target HF solver, 8% bonus rounded up, indivisible-token guard, atomic rollback. |
-| Protected direct buy (`direct_buy`) | Target (#896) | Buyer authorizes `Pool.repay_for` to pull `repay`. Buyer receives seized basket (+ 8% bonus). | `max_payment`, per-asset `min_collateral_out`, `deadline`, and issuer transfer restrictions. Available before, during, and after an auction expires. |
+| Protected direct buy (`direct_buy`) | Target (#896) | Buyer authorizes `Pool.repay_for` to pull `repay`. Buyer receives seized basket (+ 8% bonus). | `max_repay_amount`, per-asset `min_collateral_out`, `deadline`, and issuer transfer restrictions. The auction lifecycle permits competing direct fills. |
 | Soroswap (`liquidate_via_soroswap`) | Target (#897–#899) | **No external buyer fronts USDC.** Approved Soroswap venue swaps the seized basket for USDC; `Engine` transiently receives proceeds and authorizes `Pool.repay_for` once. | Pinned router and `borrow_asset` (USDC), bound path and `recipient = Engine`, `max_input` cap, `actual_out >= min_out >= repay`, and `deadline`. Surplus returns to borrower; roll back every leg on failure. |
-| Dutch auction (`open_auction`, `bid_auction`, `close_lot`) | Target (#900–#904) | **Open / expire move no funds.** On fill, eligible bidder fronts USDC via `Pool.repay_for` and receives the purchased collateral slice. | `lot_version`, `price_floor_bps`, `max_payment`, `min_collateral_out`, `deadline`, `remaining_repay`, live debt, and live health. |
+| Dutch auction (`open_auction`, `bid_auction`, `close_lot`) | Implemented | **Open / expire move no funds.** On fill, eligible bidder fronts USDC via `Pool.repay_for` and receives the purchased collateral slice. | `lot_version`, `price_floor_bps`, `max_payment`, `min_collateral_out`, `deadline`, `remaining_repay`, live debt, and live health. |
 
 SoroSwap’s SDK can discover quotes and build transactions. For issue #897, demonstrate that the selected path is callable within one Soroban transaction on the intended network and record the router version, asset IDs, ledger, and simulated balance changes. Blend provides a reference for descending-price auctions and partial fills; its liability-transfer model differs from this project’s requirement to receive USDC at settlement. [Soroswap SDK](https://github.com/soroswap/sdk) · [Blend auction mechanics](https://docs.blend.capital/users/auctions)
 
@@ -238,7 +239,7 @@ sequenceDiagram
     participant P as Pool
 
     Note over K,P: Route 2 — Soroswap Execution (no external USDC buyer)
-    K->>E: Submit liquidate_via_soroswap(borrower, path, max_input, min_out, deadline)
+    K->>E: Submit liquidate_via_soroswap(borrower, terms)
     E->>P: Read accrued debt (get_user_debt)
     E->>V: Check health, oracle prices, and seize_batch(capped_basket)
     V-->>E: Transfer seized collateral tokens to Engine
@@ -265,11 +266,11 @@ sequenceDiagram
 
     opt Borrower cures before a fill
         K->>P: repay(...) or Vault.deposit(...)
-        K->>E: close_lot(borrower) -> Cured (0 funds moved)
+        K->>E: close_lot(lot_id) -> Cured (0 funds moved)
     end
 
     opt Expiry without full fill (now >= expires_at)
-        K->>E: close_lot(borrower) -> Expired (0 funds moved)
+        K->>E: close_lot(lot_id) -> Expired (0 funds moved)
         Note over P,V: Debt & collateral stay live; Direct Buy, Soroswap, or new auction remain available
     end
 ```
@@ -290,18 +291,18 @@ sequenceDiagram
 
 ### Route selection
 
-The three routes are **permissionless and non-exclusive**. They all read from and settle against the same live `Pool` debt and `Vault` position rather than placing an exclusive lock on collateral:
+The routes settle against the same live `Pool` debt and `Vault` position. Any eligible buyer or executor can submit a fill for a route enabled on the deployment.
 
 1. **Preview live state (`Q`)**: Read `Pool.get_user_debt(user)`, `Engine.is_liquidatable(user)`, `Engine.calculate_partial_repayment(user)`, `Vault.get_position(user)`, `Vault.get_asset_config(asset)`, and `Oracle.get_price_or_fail(asset)`.
-2. **Select Soroswap when executable DEX depth exists**: If the collateral asset has an approved Soroswap route and an executable quote yields `min_out >= repay` within the `max_input` cap (at most `repay + 8%` oracle value unless policy overrides), an executor can settle immediately with zero USDC capital outlay.
-3. **Select Direct Buy when a funded buyer wants fixed 8% bonus execution**: If DEX depth is absent, illiquid, or off-quote and an eligible buyer holds USDC, the buyer can call `direct_buy` (or legacy `liquidate`) at the fixed 8% bonus (`LIQUIDATION_BONUS_BPS = 800`) with bounded `max_payment`, `min_collateral_out`, and `deadline`.
-4. **Open a Dutch auction when neither DEX depth nor an 8%-bonus buyer is present**: Anyone can call `open_auction(user)` to start a descending-price curve from oracle value toward `price_floor_bps` (`8_000` bps default = up to 20% discount), enabling price discovery for less-liquid RWAs while keeping Direct Buy, Soroswap, and borrower cure active.
+2. **Select Soroswap when executable DEX depth exists**. On a deployment with the swap interface and an approved router for the basket, an executable quote with `min_out >= repay_target` within each `max_input` cap permits settlement without the executor fronting USDC.
+3. **Select direct buy for fixed 8% bonus execution**. A funded eligible buyer can call `liquidate` with a repayment cap. Where the protected interface is deployed, `direct_buy` also accepts `min_collateral_out` and `deadline`.
+4. **Open a Dutch auction for price discovery**. Anyone can call `open_auction(user)` for a position with eligible collateral. By default the price descends from oracle parity toward `8_000` bps (up to a 20% discount). The borrower can still repay or add collateral and eligible competing routes can still fill.
 
 ### Direct-buy availability
 
-- **Legacy preservation:** `liquidate(liquidator, user, max_repay_amount)` remains unchanged for existing integrations.
+- **Legacy preservation:** `liquidate(liquidator, user, max_repay_amount)` retains its ABI and its settlement behavior under default policy.
 - **Protected entry point (#896):** `direct_buy(buyer, user, max_repay_amount, min_collateral_out, deadline)` adds slippage, payment, expiry, and issuer-restriction checks (including validating that `buyer` and `Engine` can hold/transfer the RWA when issuer transfer rules or allowlists apply).
-- **Always open when liquidatable:** Direct buy is never blocked by an open or expired Dutch auction. If a direct buyer fills while an auction lot is open, the direct fill settles against live debt/collateral first and updates or supersedes the open lot; after an auction expires, direct buy remains immediately available against the live position.
+- **Alongside auctions:** Direct buy remains available under the live eligibility and policy checks whether an auction is open or expired. A competing direct fill settles against live debt and collateral and updates or supersedes the open lot.
 
 ### Borrower cure
 
@@ -309,15 +310,15 @@ Because opening a Dutch auction moves **no collateral** out of `Vault` and creat
 
 - **Partial or full repayment:** Calling `Pool.repay` (or third-party `Pool.repay_for`) reduces debt (paying interest first, respecting `MIN_REMAINING_DEBT`) and raises the health factor.
 - **Collateral top-up:** Calling `Vault.deposit` adds supported collateral and raises the health factor.
-- **Effect on open lots and pending fills:** Every fill path re-verifies `debt > 0` and `HF < 10_000 bps` inside both `Engine` and `Vault.seize_batch`. Once `HF >= 10_000 bps` or `debt == 0`, any subsequent `direct_buy`, `liquidate`, `liquidate_via_soroswap`, or `bid_auction` fails closed, and any caller can invoke `close_lot(user)` to transition the open lot to terminal state `Cured` with zero token transfers.
+- **Effect on open lots and pending fills:** Every fill path re-verifies `debt > 0` and `HF < 10_000 bps` inside both `Engine` and `Vault.seize_batch`. Once `HF >= 10_000 bps` or `debt == 0`, any subsequent `direct_buy`, `liquidate`, `liquidate_via_soroswap`, or `bid_auction` fails closed, and any caller can invoke `close_lot(lot_id)` to record `Cured` with zero token transfers if the lot is still unexpired.
 
 ### No-buyer outcome
 
 If a Dutch auction reaches `expires_at` (`now >= expires_at`) without a fill—or after partial fills that leave remaining debt—and no direct buyer or Soroswap route steps in:
 
-1. **Lot closure moves zero funds:** Calling `close_lot(user)` marks the lot `Expired` without moving collateral or USDC.
+1. **Lot closure moves zero funds:** Calling `close_lot(lot_id)` marks the lot `Expired` without moving collateral or USDC.
 2. **Debt remains live:** Remaining principal and interest stay recorded in `Pool` and continue accruing fixed linear APR (`V1_BORROW_APR_BPS`). Remaining collateral stays in `Vault`.
-3. **Fallback routes stay open:** Protected Direct Buy and Soroswap remain immediately callable on the live position, and a new auction lot (`lot_version + 1`) can be opened if the position is still liquidatable (`HF < 10_000 bps`).
+3. **Fallback routes stay open:** `liquidate` remains available for eligible collateral. Protected direct buy and Soroswap can fill where deployed and permitted by policy. A fresh auction gets a new `lot_id` and a higher version if the position remains eligible.
 4. **Shortfall and lender liquidity impact:** If collateral cannot cover the full debt plus bonus (`covered < debt`) or no buyer appears at the floor, unpaid principal stays on the borrower’s debt record (`total_borrowed` in `Pool`). Because `Pool.get_available_liquidity() = total_supply - total_borrowed`, unpaid principal directly reduces the USDC cash lenders can withdraw via `withdraw_liquidity` until the debt is repaid or recovered; the protocol provides no automatic shortfall bailout.
 
 ---
@@ -350,7 +351,7 @@ $$\text{price\_bps}(now) = \text{start\_price\_bps} - \left\lfloor \frac{(\text{
 - Crossover with Direct Buy (`8%` bonus $\equiv 10\,000 / 1.08 \approx 9\,259.26$ bps): occurs at $\approx 37\%$ of duration (`t ≈ 1_333 s` for a `3_600 s` lot). Before crossover, Direct Buy gives more collateral per USDC; after crossover, the auction offers a deeper discount down to `price_floor_bps = 8_000`.
 - For a bidder paying `repay` USDC at `price_bps(now)`:
   $$\text{seized\_value\_quote} = \left\lfloor \frac{\text{repay} \cdot 10\,000}{\text{price\_bps}(now)} \right\rfloor$$
-  and when `collateral_value` cannot cover `repay` at `price_bps(now)` (undercollateralized shortfall), the fillable repayment is capped by `floor(collateral_value * price_bps(now) / 10_000)` while preserving `0` or `>= MIN_REMAINING_DEBT` (`1.0000000` USDC), mirroring `calculate_partial_repayment`.
+   If the basket cannot cover the target even before token rounding, the auction caps payment at `ceil(actual_collateral_value * price_bps(now) / 10_000)`. Downward token rounding alone keeps the full payment. A fill must leave either `0` or at least `MIN_REMAINING_DEBT` (`1.0000000` USDC).
 
 ### Rounding specification
 
@@ -372,10 +373,10 @@ Every rounding direction is chosen to protect `Pool` solvency and prevent zero-p
 
 ### Effect of configuration changes on existing lots
 
-When governance updates sale policies (`set_sale_policy`, router address, or risk/oracle parameters):
+The #893 policy design adds per-asset `get_sale_policy(asset)` and an administrator-authorized `set_sale_policy(asset, policy)`. `SalePolicy` contains `direct_enabled: bool`, `auction_enabled: bool`, `auction: AuctionParams` and `soroswap_router: Option<Address>`. A missing policy enables legacy direct settlement and auctions with the default parameters, with no approved Soroswap router. Stored auction parameters must satisfy the documented bounds even when auctions are disabled. Direct liquidation considers enabled assets in its existing largest-balance order. If disabled assets prevent assembling the computed basket, the call rejects with `SaleRouteDisabled`.
 
-- **Snapshotted at `open_auction` (unaffected mid-lot):** `duration_secs`, `start_price_bps`, `price_floor_bps`, `max_discount_bps`, and `executor_reward_bps` are copied into the `AuctionLot` struct when opened. Updating these defaults applies **only to newly opened lots** so active bidders see a deterministic curve until expiry.
-- **Evaluated live on every fill (effective immediately):** `VaultPauseFlag::Liquidation`, `PoolPauseFlag::Repay`, route/venue enable flags, pinned Soroswap router allowlist, oracle prices/staleness, vault `AssetConfig` (already locked while collateral is held), live `Pool` debt, and live `Vault` collateral balances are always read fresh on every fill.
+- **Snapshotted at `open_auction`:** `duration_secs`, `start_price_bps`, `price_floor_bps`, `max_discount_bps`, and `executor_reward_bps` are copied into the lot for its full lifetime. Mixed-asset lots use the highest start and floor prices, the longest duration and the lowest reward. Updated economics apply to newly opened lots.
+- **Evaluated live on each fill:** Pause gates, route permissions, pinned Soroswap router, oracle prices, current vault balances and current pool debt apply immediately. A disabled auction asset becomes ineligible for fills and can rejoin an open lot if re-enabled before expiry and it was in the original basket. Disabling every otherwise available auction asset produces `SaleRouteDisabled` on open, preview or bid as applicable. The stored lot and price curve are preserved.
 
 ---
 
@@ -384,20 +385,90 @@ When governance updates sale policies (`set_sale_policy`, router address, or ris
 To allow borrower cure, competing direct buys, Soroswap fills, and partial auction fills to coexist safely without locking collateral:
 
 - **Monotonic `lot_version: u64`:** Every position tracks a `lot_version` counter (starting at `1` on first open, incrementing on every partial fill, lot resize, or close, and never resetting).
-- **Optimistic concurrency on `bid_auction`:** A bidder supplies `(expected_lot_version, max_repay, min_collateral_out, deadline)`. If `lot.version != expected_lot_version`, `lot.status != Open`, or `now >= lot.expires_at`, the bid reverts immediately—rejecting stale off-chain simulations.
+- **Optimistic concurrency on `bid_auction`:** A bidder supplies `AuctionBid { expected_version, max_payment, min_collateral_out, deadline }`. A changed version rejects with `StaleLot`. A terminal lot with a matching version rejects with `AuctionExpired`. Even an unchanged version can produce a different fill because time and oracle prices advance. Bidder limits bound that execution.
 - **Live recheck and resizing on every fill:**
   1. `Engine` and `Vault` recheck `debt > 0` and `HF < 10_000 bps`. If cured, any fill reverts and `close_lot` transitions the lot to `Cured`.
   2. `Engine` recomputes `live_max_repay = calculate_partial_repayment(user)` and inspects live `Vault.get_position(user)`.
-  3. For an auction bid, `effective_repay = min(bid_max_repay, lot.remaining_repay, live_max_repay)`. If a competing fill (e.g., a borrower partial repay or partial direct buy) reduced `live_max_repay` or collateral:
-     - If `effective_repay > 0`, `remaining_debt` obeys `MIN_REMAINING_DEBT`, and the seized collateral still meets the bidder's `min_collateral_out`, the bid settles for `effective_repay`, decrements `lot.remaining_repay` (clamped to live `calculate_partial_repayment` after fill), and increments `lot.version`.
+   3. For an auction bid, payment is bounded by `min(max_payment, lot.remaining_repay, live_max_repay, live_debt)` and the remaining eligible basket. If a borrower partial repayment or competing fill reduced the live repayment limit or collateral:
+     - If `effective_repay > 0`, `remaining_debt` obeys `MIN_REMAINING_DEBT`, and the seized collateral still meets the bidder's `min_collateral_out`, the bid settles for `effective_repay`, reduces `lot.remaining_repay` by the settled amount, reconciles it against live debt, and increments `lot.version`.
      - If `effective_repay == 0` or `min_collateral_out` / `MIN_REMAINING_DEBT` is violated, the bid rolls back atomically.
-  4. If a competing fill leaves the position healthy (`HF >= 10_000 bps`) or `debt == 0`, any caller can invoke `close_lot(user)` to mark the open lot `Superseded` / `Cured` without moving funds.
+  4. A competing direct fill into a still-live lot reconciles it in the same transaction and records `Superseded` when it completes the lot's target or cures the loan. If a borrower cures through repayment or deposit, anyone can call `close_lot(lot_id)` to persist the terminal state without moving funds.
+
+## Sample sale calls
+
+The examples use pseudocode with symbolic contract and account addresses. All amounts are integers in base units. `Rwa` and `Usdc` each use seven decimals in these examples. The basket preview, protected direct buy and Soroswap calls illustrate the interface design. See the [engine reference](contracts/liquidation-engine.md#protected-direct-buy-and-soroswap-interface-design).
+
+The proposed basket preview for the baseline in Examples 1–2 returns a repayment estimate and collateral at live prices. This example assumes the router is approved. The executor still needs an executable swap quote.
+
+```text
+preview_liquidation(Borrower, 400_000_000)
+=> { borrow_asset: Usdc, outstanding_debt: 1_000_000_000, repay_amount: 400_000_000,
+     collateral_out: [{ asset: Rwa, amount: 432_000_000 }],
+     available_routes: [Direct, Auction, Swap] }
+```
+
+### Direct settlement
+
+Use the baseline from Examples 1–2 below. Both successful calls pay 40 USDC, deliver 43.2 RWA and leave 60 USDC debt. The protected call adds per-token minimums and a ledger deadline.
+
+```text
+liquidate(Buyer, Borrower, 400_000_000)
+=> { user: Borrower, repaid: 400_000_000, seized: 432_000_000, bonus: 32_000_000 }
+
+direct_buy(Buyer, Borrower, 400_000_000, [{ asset: Rwa, amount: 432_000_000 }], 1_200)
+=> { user: Borrower, repaid: 400_000_000, seized: 432_000_000, bonus: 32_000_000 }
+```
+
+Each result describes a separate fill against the same initial state. `SaleSettled` reports `route = Direct`, `lot_id = None` and the exact `Rwa` amount. The protected call at timestamp `1_201` returns `TermsExpired (18)` under the proposed interface. A live basket that delivers less than `432_000_000` RWA base units returns `CollateralLimit (19)`.
+
+### Soroswap settlement
+
+The approved router swaps the bound RWA input for USDC and returns the output to the engine. This example uses the baseline from Examples 1–2 and an executor reward of zero.
+
+```text
+liquidate_via_soroswap(Borrower, {
+  repay_target: 400_000_000, router: ApprovedRouter, recipient: Engine,
+  legs: [{ path: [Rwa, Usdc], max_input: { asset: Rwa, amount: 432_000_000 } }],
+  min_out: 400_000_000, executor: Executor, deadline: 1_200
+})
+=> { user: Borrower, repaid: 400_000_000,
+     collateral_in: [{ asset: Rwa, amount: 432_000_000 }], actual_out: 420_000_000,
+     executor_reward: 0, borrower_surplus: 20_000_000 }
+```
+
+If the measured output is `390_000_000`, `InsufficientSwapOutput` rejects the call. The borrower keeps the original collateral and debt and the pool receives no payment.
+
+### Dutch auction quote, fill and status
+
+This example uses the 110 RWA position from Example 3. At timestamp `1_000`, the first lot opens at oracle parity and the buyer bids in the same ledger. The lot initially targets 100 USDC. The following output shows just the relevant lot and status fields.
+
+```text
+open_auction(Borrower)
+=> { lot_id: 1, version: 1, status: Open, started_at: 1_000, expires_at: 4_600,
+     remaining_repay: 1_000_000_000, ... }
+
+preview_auction_fill(1, 400_000_000)
+=> { lot_id: 1, lot_version: 1, price_bps: 10_000, repay_amount: 400_000_000,
+     seized_value_quote: 400_000_000, collateral_out: [{ asset: Rwa, amount: 400_000_000 }],
+     remaining_repay_after: 600_000_000 }
+
+bid_auction(Bidder, 1, { expected_version: 1, max_payment: 400_000_000,
+  min_collateral_out: [{ asset: Rwa, amount: 400_000_000 }], deadline: 1_200 })
+=> same quote fields as the preview in this ledger
+
+get_sale_status(1)
+=> { lot: { lot_id: 1, version: 2, status: Open, remaining_repay: 600_000_000, ... },
+     outstanding_debt: 600_000_000 }
+```
+
+- **Stale quote:** A second buyer submits the same `expected_version: 1` at timestamp `1_010`. `bid_auction` returns `StaleLot (17)` because the stored version is `2`. No second repayment or collateral transfer occurs. Read `get_sale_status(1)` and preview again if the lot is open.
+- **Already filled:** In a separate race, another bidder fills lot `7`, which advances from version `3` to `4` and reaches `Filled`. A signed bid submitted before its deadline with `expected_version: 3` returns `StaleLot (17)`. A bid with `expected_version: 4` returns `AuctionExpired (15)`. `get_sale_status(7)` reports `Filled` and the remaining loan debt; `close_lot(7)` returns the terminal record without moving funds.
 
 ---
 
 ## Worked examples and balance reconciliations
 
-All examples below use 7-decimal token precision (`1.0000000` unit = `10_000_000` base units) and verify exact conservation across **Borrower**, **Buyer / Bidder**, **Vault**, **Engine**, **Soroswap Venue**, **Pool**, and **Lender**.
+All examples below use 7-decimal token precision (`1.0000000` unit = `10_000_000` base units). The listed debt amounts are scenario snapshots that omit additional interest accrual between the shown timestamps.
 
 ### Common baseline state (Examples 1 & 2)
 
@@ -410,7 +481,7 @@ All examples below use 7-decimal token precision (`1.0000000` unit = `10_000_000
 
 ### Example 1 — Protected Direct Buy (`40 USDC` fill at `8%` bonus)
 
-Buyer authorizes `direct_buy(buyer, borrower, max_repay=40.0000000, min_collateral=43.2000000, deadline)`:
+Buyer authorizes `direct_buy` with `max_repay_amount = 40.0000000 USDC`, a `min_collateral_out` of `43.2000000 RWA`, and a deadline.
 
 - `repay = 40.0000000`, `bonus = ceil(40.0000000 * 800 / 10_000) = 3.2000000`, `seized = 43.2000000 RWA`.
 - `Pool.repay_for` credits `5.0000000` interest first and reduces principal by `35.0000000`, leaving `60.0000000` unpaid principal (`0` interest).
@@ -430,7 +501,7 @@ Buyer authorizes `direct_buy(buyer, borrower, max_repay=40.0000000, min_collater
 
 ### Example 2 — Soroswap Route (Exact `40`, Rollback `39`, Surplus `42`)
 
-Executor calls `liquidate_via_soroswap` with `repay_target = 40.0000000`, `max_input = 43.2000000 RWA`, `min_out = 40.0000000 USDC`, `recipient = Engine`, `executor_reward_bps = 0`, `surplus_recipient = Borrower`.
+Executor calls `liquidate_via_soroswap` with `repay_target = 40.0000000`, a leg capped at `43.2000000 RWA`, `min_out = 40.0000000 USDC`, and `recipient = Engine`. The policy sets the reward to zero and the surplus goes to the borrower.
 
 #### Case 2A — Exact swap return (`actual_out = 40.0000000` against `min_out = 40.0000000`)
 
@@ -465,17 +536,17 @@ Executor calls `liquidate_via_soroswap` with `repay_target = 40.0000000`, `max_i
 - **Step 1 (`t = 1_000` — `open_auction`):** Snapshot `start_price_bps = 10_000`, `price_floor_bps = 8_000`, `duration = 3_600` (`expires_at = 4_600`), `remaining_repay = 100.0000000`, `lot_version = 1`. **`0` RWA and `0` USDC move.**
 - **Step 2 (`t = 2_800` — Partial `bid_auction` by Bidder A):**
   - `elapsed = 1_800` s -> `price_bps = 10_000 - floor((10_000 - 8_000) * 1_800 / 3_600) = 9_000 bps` (10% discount).
-  - Bidder A bids `repay = 40.0000000 USDC` (`expected_lot_version = 1`, `min_collateral_out = 44.4444444`).
+  - Bidder A bids with `max_payment = 40.0000000 USDC`, `expected_version = 1`, and a `min_collateral_out` of `44.4444444 RWA`.
   - Collateral delivered: `floor(40.0000000 * 10_000 / 9_000) = 44.4444444 RWA` (`444_444_444` base units) `Vault -> Engine -> Bidder A`.
   - `Pool.repay_for(Bidder A, borrower, USDC, 40.0000000)`: credits `5.0000000` interest, reduces principal by `35.0000000`, leaving `60.0000000` principal (`0` interest).
   - Remaining collateral = `110.0000000 - 44.4444444 = 65.5555556 RWA`; post-fill `HF = 65.5555556 * 8_000 / 60.0000000 = 8_740 bps < 10_000 bps` (still liquidatable).
   - Lot updates to `remaining_repay = 60.0000000`, `lot_version = 2`, status `Open`.
-- **Step 3 (`t = 2_900` — Follow-up `direct_buy` by Buyer B):**
-  - Buyer B pays `60.0000000 USDC` (`max_repay = 60.0000000`, `min_collateral = 64.8000000`).
+- **Step 3 (`t = 2_900` — Follow-up `liquidate` by Buyer B):**
+  - Buyer B pays `60.0000000 USDC` (`max_repay_amount = 60.0000000`).
   - `bonus = ceil(60.0000000 * 800 / 10_000) = 4.8000000`, `seized = 64.8000000 RWA` (`<= 65.5555556` available).
   - `Pool.repay_for(Buyer B, borrower, USDC, 60.0000000)` reduces principal by `60.0000000` -> **`0` debt remaining** (cumulative: `5.0000000` interest paid, `95.0000000` principal paid, `0` surplus, `0` unpaid debt).
   - Borrower keeps `65.5555556 - 64.8000000 = 0.7555556 RWA` debt-free in `Vault`.
-  - `close_lot` transitions lot `v2` to terminal `Cured` / `Superseded` with `0` funds moved. `Pool` now holds full `205.0000000 USDC` cash (`total_borrowed = 0`), allowing Lender to withdraw all `205.0000000 USDC`.
+  - The direct fill transitions the lot to `Superseded` at version `3`. A subsequent `close_lot` returns that terminal record with zero funds moved. `Pool` now holds `205.0000000 USDC` cash (`total_borrowed = 0`), allowing Lender to withdraw all `205.0000000 USDC`.
 
 | Account / Contract | Initial (RWA / USDC) | After Step 2 Auction Fill (RWA / USDC) | After Step 3 Direct Buy + Close (RWA / USDC) |
 | --- | --- | --- | --- |
@@ -505,14 +576,14 @@ Every state transition below applies per borrower position and active `AuctionLo
 | From State | Transition / Entry Point | Authorized Actor | Preconditions & On-Chain Guards | Custody & Fund Movement | To State | Terminal Outcome |
 | --- | --- | --- | --- | --- | --- | --- |
 | `Healthy` | Oracle price drop or APR accrual (`is_liquidatable`) | Permissionless (read check) | `Pool.get_user_debt(user) > 0` and `Vault.get_health_factor(user) < 10_000 bps` | None | `Liquidatable` | Position eligible for Direct Buy, Soroswap, or Auction open |
-| `Liquidatable` (or `AuctionOpen`) | `liquidate` (legacy) or `direct_buy` (protected) | Eligible Direct Buyer / Liquidator (`buyer.require_auth()`, `buyer != user`) | Not paused (`Vault::Liquidation`, `Pool::Repay`); `debt > 0`; `HF < 10_000`; `now <= deadline`; `repay <= max_payment`; `seized >= min_collateral_out`; issuer restrictions & rounding guard pass; `remaining_debt == 0 \|\| >= MIN_REMAINING_DEBT` | `Vault -> Engine -> Buyer` (collateral + 8% bonus); `Buyer -> Pool` (`repay` USDC) | `Healthy` / `Closed` (if `HF >= 10_000` or `debt == 0`) or stays `Liquidatable` (`AuctionOpen` lot bumped/resized or superseded) | **DirectFilled** (partial or full settlement; zero Engine residual) |
+| `Liquidatable` (or `AuctionOpen`) | `liquidate` (legacy) or `direct_buy` (protected) | Eligible Direct Buyer / Liquidator (`buyer.require_auth()`, `buyer != user`) | Live health, pause, repayment cap, issuer and rounding checks pass. Protected direct buy also requires `now <= deadline` and meets each `min_collateral_out`. Residual debt is zero or at least `MIN_REMAINING_DEBT`. | `Vault -> Engine -> Buyer` (collateral + 8% bonus); `Buyer -> Pool` (`repay` USDC) | `Healthy` / `Closed` (if `HF >= 10_000` or `debt == 0`) or stays `Liquidatable` (`AuctionOpen` lot bumped/resized or superseded) | **DirectFilled** (partial or full settlement; zero Engine residual) |
 | `Liquidatable` (or `AuctionOpen`) | `liquidate_via_soroswap` | Permissionless Executor | Not paused; pinned Soroswap router & path to `borrow_asset`; `recipient == Engine`; `now <= deadline`; `input <= max_input`; `actual_out >= min_out >= repay`; issuer & rounding checks pass | `Vault -> Engine -> Soroswap` (basket); `Soroswap -> Engine` (`actual_out`); `Engine -> Pool` (`repay`); `Engine -> Borrower` (`surplus`, less `executor_reward`) | `Healthy` / `Closed` or stays `Liquidatable` (`AuctionOpen` lot bumped/resized or superseded) | **Swapped** (debt reduced by `repay`; surplus delivered to Borrower; zero Engine residual) |
 | `Liquidatable` | `open_auction` | Permissionless Caller | Not paused; `is_liquidatable(user) == true`; no active `Open` lot for `user`; `calculate_partial_repayment > 0` | None (`0` RWA, `0` USDC moved) | `AuctionOpen` (`lot_version += 1`) | Non-terminal (`AuctionOpen`; policy parameters snapshotted) |
-| `AuctionOpen` | `bid_auction` (partial fill) | Eligible Bidder (`bidder.require_auth()`, `bidder != user`) | Not paused; `lot.status == Open`; `now < lot.expires_at`; `expected_version == lot.version`; live `HF < 10_000`; `effective_repay <= max_payment`; `seized >= min_collateral_out`; `remaining_debt >= MIN_REMAINING_DEBT` and remaining lot > 0 and post-fill `HF < 10_000` | `Vault -> Engine -> Bidder` (collateral at `price_bps(now)`); `Bidder -> Pool` (`effective_repay` USDC) | `AuctionOpen` (`lot_version += 1`, `remaining_repay` updated) | Non-terminal partial fill; lot remains open at bumped version |
-| `AuctionOpen` | `bid_auction` (final / full fill) | Eligible Bidder (`bidder.require_auth()`, `bidder != user`) | Same guards as partial fill, and post-fill `lot.remaining_repay == 0` or `debt == 0` or `HF >= 10_000 bps` | `Vault -> Engine -> Bidder` (collateral at `price_bps(now)`); `Bidder -> Pool` (`effective_repay` USDC) | `Healthy` / `Closed` (if full) or `Liquidatable` (if lot target reached while still `< 10_000`) | **Filled** (terminal lot outcome) |
+| `AuctionOpen` | `bid_auction` (partial fill) | Eligible Bidder (`bidder.require_auth()`, `bidder != user`) | Live health and pause checks pass. `lot.status == Open`, `now < lot.expires_at`, `now <= deadline` and `expected_version == lot.version`. Payment and delivered collateral satisfy the buyer's limits and residual debt is zero or at least `MIN_REMAINING_DEBT`. A partial fill leaves a live offer. | `Vault -> Engine -> Bidder` (collateral at `price_bps(now)`); `Bidder -> Pool` (`effective_repay` USDC) | `AuctionOpen` (`lot_version += 1`, `remaining_repay` updated) | Non-terminal partial fill; lot remains open at bumped version |
+| `AuctionOpen` | `bid_auction` (final fill) | Eligible Bidder (`bidder.require_auth()`, `bidder != user`) | Same bid guards. The fill reaches the target, clears the debt, restores health or consumes the remaining basket. | `Vault -> Engine -> Bidder` (collateral at `price_bps(now)`); `Bidder -> Pool` (`effective_repay` USDC) | `Healthy`, `Closed` or still `Liquidatable` | **Filled** or **Exhausted** (see [status meanings](contracts/liquidation-engine.md#auction-settlement-and-status)) |
 | `AuctionOpen` | `Pool.repay` or `Vault.deposit`, then `close_lot` | Borrower cures (`user.require_auth()`); anyone calls `close_lot` | Cure restores `debt == 0` or `HF >= 10_000 bps`; `close_lot` verifies `!is_liquidatable(user)` | Cure moves Borrower USDC/collateral to Pool/Vault; `close_lot` moves `0` funds | `Healthy` / `Closed` | **Cured** (terminal lot outcome; no collateral seized) |
-| `AuctionOpen` | Competing `direct_buy` / `liquidate` / `liquidate_via_soroswap`, then `close_lot` | Competing Buyer/Executor fills; anyone calls `close_lot` | Competing fill reduces `debt == 0`, restores `HF >= 10_000`, or exhausts `remaining_repay` | Competing fill settles as above; `close_lot` moves `0` funds | `Healthy` / `Closed` or `Liquidatable` | **Superseded** (terminal lot outcome) |
-| `AuctionOpen` | `close_lot` (after expiry) | Permissionless Caller | `lot.status == Open` and `now >= lot.expires_at` | None (`0` RWA, `0` USDC moved) | `Liquidatable` (debt & collateral remain live) | **Expired** (terminal lot outcome; Direct Buy, Soroswap, and re-auction remain available) |
+| `AuctionOpen` | Competing `direct_buy` / `liquidate` / `liquidate_via_soroswap` | Competing Buyer/Executor fills | Competing fill clears debt, restores `HF >= 10_000`, or exhausts `remaining_repay` | Competing fill settles and reconciles the lot atomically | `Healthy` / `Closed` or `Liquidatable` | **Superseded** when the fill cures the position or completes the lot target, or **Exhausted** when it leaves an empty basket and unpaid debt |
+| `AuctionOpen` | `close_lot` (after expiry) | Permissionless Caller | `lot.status == Open` and `now >= lot.expires_at` | None (`0` RWA, `0` USDC moved) | Debt and collateral remain live | **Expired** (eligible positions can use the available routes) |
 | `AuctionOpen` / `Liquidatable` | `Vault.pause(Liquidation)` or `Pool.pause(Repay)` | Protocol Admin (`admin.require_auth()`) | Admin sets pause flag | None (`0` RWA, `0` USDC moved) | `Paused` (fills blocked; `Pool.repay` may stay open) | Non-terminal hold until admin unpauses |
 
 ---

@@ -166,20 +166,42 @@ pub fn open_auction(env: Env, user: Address) -> Result<AuctionLot, EngineError> 
         _ => return Err(EngineError::NoPosition),
     };
 
-    let mut basket: Vec<CollateralAsset> = Vec::new(&env);
-    for item in position.collateral.iter() {
-        if item.amount > 0 {
-            if basket.len() >= MAX_LOT_BASKET_ASSETS {
-                break;
-            }
-            basket.push_back(item);
-        }
-    }
-    if basket.is_empty() {
+    let mut eligible = position
+        .collateral
+        .iter()
+        .filter(|item| item.amount > 0)
+        .peekable();
+    if eligible.peek().is_none() {
         return Err(EngineError::NoPosition);
     }
+    let mut basket: Vec<CollateralAsset> = Vec::new(&env);
+    let mut params: Option<AuctionParams> = None;
+    for item in eligible {
+        let policy = storage::get_sale_policy(&env, &item.asset);
+        if !policy.auction_enabled {
+            continue;
+        }
+        let asset_params = policy.auction;
+        if let Some(combined) = &mut params {
+            // A shared curve must never clear below any asset's opening terms.
+            combined.duration_secs = combined.duration_secs.max(asset_params.duration_secs);
+            combined.start_price_bps = combined.start_price_bps.max(asset_params.start_price_bps);
+            combined.price_floor_bps = combined.price_floor_bps.max(asset_params.price_floor_bps);
+            combined.max_discount_bps =
+                combined.max_discount_bps.min(asset_params.max_discount_bps);
+            combined.executor_reward_bps = combined
+                .executor_reward_bps
+                .min(asset_params.executor_reward_bps);
+        } else {
+            params = Some(asset_params);
+        }
+        basket.push_back(item);
+        if basket.len() >= MAX_LOT_BASKET_ASSETS {
+            break;
+        }
+    }
 
-    let params = default_auction_params();
+    let params = params.ok_or(EngineError::SaleRouteDisabled)?;
     validate_auction_params(&params)?;
 
     let expires_at = now
@@ -405,7 +427,15 @@ fn quote_lot(
     let mut covered_quote: i128 = 0;
     let mut covered_before_rounding = false;
 
-    let mut collateral = lot.basket.clone();
+    let mut collateral = Vec::new(env);
+    for item in lot.basket.iter() {
+        if storage::get_sale_policy(env, &item.asset).auction_enabled {
+            collateral.push_back(item);
+        }
+    }
+    if collateral.is_empty() {
+        return Err(EngineError::SaleRouteDisabled);
+    }
     let len = collateral.len();
     let mut collateral_out: Vec<CollateralAsset> = Vec::new(env);
 

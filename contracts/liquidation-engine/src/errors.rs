@@ -30,4 +30,6 @@ pub enum EngineError {
     TermsExpired = 18,
     CollateralLimit = 19,
     AuctionStillOpen = 20,
+    /// The collateral policy disables this sale route.
+    SaleRouteDisabled = 21,
 }

@@ -263,6 +263,20 @@ pub fn liquidate(
     let mut collateral = position.collateral;
     let len = collateral.len();
     let mut basket = soroban_sdk::Vec::new(&env);
+    let mut route_limited = false;
+    for i in 0..len {
+        let mut item = collateral.get_unchecked(i);
+        if item.amount > 0 && !storage::get_sale_policy(&env, &item.asset).direct_enabled {
+            item.amount = 0;
+            collateral.set(i, item);
+            route_limited = true;
+        }
+    }
+    let insufficient_collateral = if route_limited {
+        EngineError::SaleRouteDisabled
+    } else {
+        EngineError::InvalidAmount
+    };
 
     for _ in 0..len {
         if remaining_value <= 0 {
@@ -279,7 +293,7 @@ pub fn liquidate(
             }
         }
 
-        let idx = best_idx.ok_or(EngineError::InvalidAmount)?;
+        let idx = best_idx.ok_or(insufficient_collateral)?;
         let candidate = collateral.get_unchecked(idx);
         let asset = candidate.asset.clone();
         let balance = candidate.amount;
@@ -345,7 +359,7 @@ pub fn liquidate(
         });
     }
     if remaining_value > 0 {
-        return Err(EngineError::InvalidAmount);
+        return Err(insufficient_collateral);
     }
     settle(
         &env,
@@ -362,7 +376,6 @@ pub fn liquidate(
         },
         &basket,
     )?;
-
     crate::auction::reconcile_after_sale(&env, &user, repay, debt_before - repay)?;
     events::SaleSettled {
         borrower: user.clone(),
