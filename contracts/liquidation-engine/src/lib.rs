@@ -79,6 +79,24 @@ impl LiquidationContract {
         liquidate::liquidate(env, liquidator, user, max_repay_amount)
     }
 
+    pub fn direct_buy(
+        env: Env,
+        buyer: Address,
+        user: Address,
+        max_repay_amount: i128,
+        min_collateral_out: soroban_sdk::Vec<shared::CollateralAsset>,
+        deadline: u64,
+    ) -> Result<LiquidationResult, EngineError> {
+        liquidate::direct_buy(
+            env,
+            buyer,
+            user,
+            max_repay_amount,
+            min_collateral_out,
+            deadline,
+        )
+    }
+
     pub fn is_liquidatable(env: Env, user: Address) -> bool {
         match liquidate::is_liquidatable(env.clone(), user) {
             Ok(flag) => flag,
