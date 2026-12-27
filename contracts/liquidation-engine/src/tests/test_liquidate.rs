@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use soroban_sdk::testutils::{Address as _, Events};
+use soroban_sdk::testutils::{Address as _, Events, Ledger};
 use soroban_sdk::{contract, contractimpl, contracttype, token, Address, Env};
 
 use super::super::*;
@@ -458,6 +458,88 @@ fn test_liquidate_respects_max_repay_amount() {
         ctx.collateral_token.balance(&ctx.liquidator),
         max_repay + bonus
     );
+}
+
+#[test]
+fn test_direct_buy_enforces_payment_and_collateral_bounds() {
+    let ctx = setup();
+    let max_repay = 1_000_000_000i128;
+    let expected_collateral = max_repay + expected_bonus(max_repay);
+    let mut minimums = soroban_sdk::Vec::new(&ctx.env);
+    minimums.push_back(shared::CollateralAsset {
+        asset: ctx.collateral_asset.clone(),
+        amount: expected_collateral,
+    });
+
+    let result = ctx.engine.direct_buy(
+        &ctx.liquidator,
+        &ctx.user,
+        &max_repay,
+        &minimums,
+        &ctx.env.ledger().timestamp(),
+    );
+
+    assert_eq!(result.repaid, max_repay);
+    assert_eq!(result.seized, expected_collateral);
+    assert_eq!(ctx.pool.get_user_debt(&ctx.user), DEBT - max_repay);
+    assert_eq!(
+        ctx.collateral_token.balance(&ctx.liquidator),
+        expected_collateral
+    );
+}
+
+#[test]
+fn test_direct_buy_rejects_expired_terms_without_moving_balances() {
+    let ctx = setup();
+    ctx.env.ledger().set_timestamp(100);
+    let before = (
+        ctx.pool.get_user_debt(&ctx.user),
+        ctx.borrow_token.balance(&ctx.liquidator),
+        ctx.collateral_token.balance(&ctx.liquidator),
+    );
+    let minimums = soroban_sdk::Vec::new(&ctx.env);
+
+    let result = ctx
+        .engine
+        .try_direct_buy(&ctx.liquidator, &ctx.user, &DEBT, &minimums, &99);
+
+    assert_eq!(result, Err(Ok(EngineError::TermsExpired)));
+    assert_eq!(
+        (
+            ctx.pool.get_user_debt(&ctx.user),
+            ctx.borrow_token.balance(&ctx.liquidator),
+            ctx.collateral_token.balance(&ctx.liquidator),
+        ),
+        before
+    );
+}
+
+#[test]
+fn test_direct_buy_rejects_unmet_or_duplicate_collateral_minimums() {
+    let ctx = setup();
+    let mut too_much = soroban_sdk::Vec::new(&ctx.env);
+    too_much.push_back(shared::CollateralAsset {
+        asset: ctx.collateral_asset.clone(),
+        amount: COLLATERAL_BALANCE + 1,
+    });
+    let result = ctx
+        .engine
+        .try_direct_buy(&ctx.liquidator, &ctx.user, &DEBT, &too_much, &100);
+    assert_eq!(result, Err(Ok(EngineError::CollateralLimit)));
+
+    let mut duplicate = soroban_sdk::Vec::new(&ctx.env);
+    duplicate.push_back(shared::CollateralAsset {
+        asset: ctx.collateral_asset.clone(),
+        amount: 1,
+    });
+    duplicate.push_back(shared::CollateralAsset {
+        asset: ctx.collateral_asset.clone(),
+        amount: 1,
+    });
+    let result = ctx
+        .engine
+        .try_direct_buy(&ctx.liquidator, &ctx.user, &DEBT, &duplicate, &100);
+    assert_eq!(result, Err(Ok(EngineError::CollateralLimit)));
 }
 
 // ---------------------------------------------------------------------------

@@ -295,6 +295,134 @@ pub fn liquidate(
     })
 }
 
+/// Settles a direct purchase with buyer-signed payment, collateral, and time
+/// bounds. The settlement itself is shared with legacy liquidation so failed
+/// issuer transfers or pool repayment roll back the entire transaction.
+pub fn direct_buy(
+    env: Env,
+    buyer: Address,
+    user: Address,
+    max_repay_amount: i128,
+    min_collateral_out: soroban_sdk::Vec<CollateralAsset>,
+    deadline: u64,
+) -> Result<LiquidationResult, EngineError> {
+    buyer.require_auth();
+
+    if env.ledger().timestamp() > deadline {
+        return Err(EngineError::TermsExpired);
+    }
+    if buyer == user {
+        return Err(EngineError::Unauthorized);
+    }
+    if max_repay_amount <= 0 {
+        return Err(EngineError::InvalidAmount);
+    }
+    if min_collateral_out.len() > 16 {
+        return Err(EngineError::CollateralLimit);
+    }
+
+    let vault_addr = storage::get_vault(&env).ok_or(EngineError::NotInitialized)?;
+    let pool_addr = storage::get_pool(&env).ok_or(EngineError::NotInitialized)?;
+    let oracle_addr = storage::get_oracle(&env).ok_or(EngineError::NotInitialized)?;
+    let vault = VaultClient::new(&env, &vault_addr);
+    let pool = PoolClient::new(&env, &pool_addr);
+    let oracle = OracleClient::new(&env, &oracle_addr);
+
+    if vault.is_operation_paused(&VaultPauseFlag::Liquidation) {
+        return Err(EngineError::VaultPaused);
+    }
+    if pool.is_operation_paused(&PoolPauseFlag::Repay) {
+        return Err(EngineError::PoolPaused);
+    }
+
+    let engine_address = env.current_contract_address();
+    let registered_engine = match vault.try_get_liquidation_engine() {
+        Ok(Ok(Some(engine))) => engine,
+        _ => return Err(EngineError::Unauthorized),
+    };
+    if registered_engine != engine_address {
+        return Err(EngineError::Unauthorized);
+    }
+
+    match pool.try_get_user_debt(&user) {
+        Ok(Ok(0)) => return Err(EngineError::NotLiquidatable),
+        Ok(Ok(_)) => {}
+        _ => return Err(EngineError::RiskUnavailable),
+    }
+
+    let (max_partial_repay, debt_before) =
+        calculate_partial_repayment_and_debt(env.clone(), user.clone())?;
+    let repay = max_repay_amount.min(max_partial_repay);
+    let bonus = calculate_bonus(env.clone(), repay)?;
+    let seized_value = repay.checked_add(bonus).ok_or(EngineError::Overflow)?;
+    let basket = build_seizure_basket(&env, &vault, &oracle, &user, seized_value)?;
+
+    for (i, minimum) in min_collateral_out.iter().enumerate() {
+        if minimum.amount <= 0
+            || min_collateral_out
+                .iter()
+                .take(i)
+                .any(|previous| previous.asset == minimum.asset)
+        {
+            return Err(EngineError::CollateralLimit);
+        }
+        let delivered = basket
+            .iter()
+            .find(|item| item.asset == minimum.asset)
+            .map(|item| item.amount)
+            .unwrap_or(0);
+        if delivered < minimum.amount {
+            return Err(EngineError::CollateralLimit);
+        }
+    }
+
+    let borrow_asset = match pool.try_get_borrow_asset() {
+        Ok(Ok(Some(asset))) => asset,
+        _ => return Err(EngineError::NotInitialized),
+    };
+    settle(
+        &env,
+        SettlementContext {
+            payer: &buyer,
+            collateral_recipient: &buyer,
+            user: &user,
+            pool_addr: &pool_addr,
+            oracle_addr: &oracle_addr,
+            borrow_asset: &borrow_asset,
+            repay,
+            debt_before,
+            payer_already_authorized: true,
+        },
+        &basket,
+    )?;
+    crate::auction::reconcile_after_sale(&env, &user, repay, debt_before - repay)?;
+    events::SaleSettled {
+        borrower: user.clone(),
+        payer: buyer.clone(),
+        route: crate::types::SaleRoute::Direct,
+        lot_id: None,
+        collateral: basket,
+        repaid: repay,
+    }
+    .publish(&env);
+
+    events::Liquidated {
+        user: user.clone(),
+        liquidator: buyer,
+        repaid: repay,
+        seized: seized_value,
+        bonus,
+    }
+    .publish(&env);
+
+    Ok(LiquidationResult {
+        user,
+        repaid: repay,
+        seized: seized_value,
+        bonus,
+    })
+}
+
 /// Preview the eligible repayment, borrow currency, route availability, and
 /// deterministic collateral seizure basket at the current ledger state.
 pub fn preview_liquidation(
