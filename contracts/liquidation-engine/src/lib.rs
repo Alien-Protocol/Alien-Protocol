@@ -42,6 +42,11 @@ impl LiquidationContract {
         admin::set_oracle(env, oracle)
     }
 
+    /// Admin-only: configure the Soroswap router address for swap-based settlement.
+    /// Setting a router enables `liquidate_via_swap`; clearing it (calling with any
+    /// address and then overwriting) or leaving it unset preserves the direct fill path.
+    pub fn set_swap_router(env: Env, router: Address) -> Result<(), EngineError> {
+        swap::admin_set_swap_router(env, router)
     pub fn set_sale_policy(
         env: Env,
         asset: Address,
@@ -70,6 +75,11 @@ impl LiquidationContract {
         storage::get_oracle(&env)
     }
 
+    /// Returns the configured Soroswap router, if any.
+    pub fn get_swap_router(env: Env) -> Option<Address> {
+        swap::get_swap_router(&env)
+    }
+
     pub fn liquidate(
         env: Env,
         liquidator: Address,
@@ -79,6 +89,20 @@ impl LiquidationContract {
         liquidate::liquidate(env, liquidator, user, max_repay_amount)
     }
 
+    /// Swap-based liquidation: seize the borrower's collateral basket, convert it
+    /// to the protocol borrow asset via the configured Soroswap router, and settle
+    /// the borrower's debt atomically.
+    ///
+    /// Returns `Err(EngineError::NotInitialized)` when no router has been
+    /// configured — callers should use `liquidate` (direct fill) in that case.
+    pub fn liquidate_via_swap(
+        env: Env,
+        liquidator: Address,
+        user: Address,
+        max_repay_amount: i128,
+        deadline: u64,
+    ) -> Result<LiquidationResult, EngineError> {
+        liquidate::liquidate_via_swap(env, liquidator, user, max_repay_amount, deadline)
     pub fn direct_buy(
         env: Env,
         buyer: Address,
@@ -178,6 +202,7 @@ mod errors;
 mod events;
 mod liquidate;
 mod storage;
+mod swap;
 #[cfg(test)]
 mod tests;
 mod types;

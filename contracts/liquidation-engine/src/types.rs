@@ -35,6 +35,9 @@ pub struct LiquidationResult {
     pub repaid: i128,
     pub seized: i128,
     pub bonus: i128,
+    /// Borrow-asset surplus forwarded to the payer when swap-based settlement
+    /// is used.  Zero on direct liquidations.
+    pub swap_surplus: i128,
 }
 
 #[contracttype]
@@ -124,6 +127,7 @@ pub struct AuctionBid {
 pub enum SaleRoute {
     Direct,
     Auction,
+    Swap,
 }
 
 #[contracttype]
