@@ -1,7 +1,7 @@
 use soroban_sdk::{Address, Env};
 
 use crate::errors::EngineError;
-use crate::types::{AuctionLot, DataKey, LotMarket};
+use crate::types::{AuctionLot, DataKey, LotMarket, SalePolicy};
 
 /// Minimum remaining TTL (~1 day at 5 s/ledger) before bumping auction storage.
 pub const AUCTION_TTL_THRESHOLD_LEDGERS: u32 = 17_280;
@@ -42,6 +42,24 @@ pub fn get_oracle(env: &Env) -> Option<Address> {
 
 pub fn set_oracle(env: &Env, oracle: &Address) {
     env.storage().persistent().set(&DataKey::Oracle, oracle);
+}
+
+pub fn get_sale_policy(env: &Env, asset: &Address) -> SalePolicy {
+    env.storage()
+        .persistent()
+        .get(&DataKey::SalePolicy(asset.clone()))
+        .unwrap_or_else(|| SalePolicy {
+            direct_enabled: true,
+            auction_enabled: true,
+            auction: crate::auction::default_auction_params(),
+            soroswap_router: None,
+        })
+}
+
+pub fn set_sale_policy(env: &Env, asset: &Address, policy: &SalePolicy) {
+    let key = DataKey::SalePolicy(asset.clone());
+    env.storage().persistent().set(&key, policy);
+    bump_persistent(env, &key);
 }
 
 fn bump_persistent(env: &Env, key: &DataKey) {

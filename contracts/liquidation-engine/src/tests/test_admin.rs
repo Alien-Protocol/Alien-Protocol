@@ -4,7 +4,9 @@ use soroban_sdk::testutils::{Address as _, Events};
 use soroban_sdk::{Address, Env, Map, Symbol, TryFromVal, Val};
 
 use crate::errors::EngineError;
-use crate::{admin, storage, LiquidationContract, LiquidationContractClient};
+use crate::{
+    admin, storage, AuctionParams, LiquidationContract, LiquidationContractClient, SalePolicy,
+};
 
 fn create_test_env_and_contract() -> (Env, Address, Address) {
     let env = Env::default();
@@ -581,4 +583,119 @@ fn test_set_oracle_authorizes_before_collision_validation() {
         // admin collides with the stored admin; auth must panic first.
         let _ = admin::set_oracle(env.clone(), admin.clone());
     });
+}
+
+#[test]
+fn test_sale_policy_defaults_and_authorized_updates() {
+    let (env, contract_id, admin) = create_test_env_and_contract();
+    let (vault, pool, oracle) = create_test_addresses(&env);
+    let client = LiquidationContractClient::new(&env, &contract_id);
+    client.initialize(&admin, &vault, &pool, &oracle);
+    let asset = Address::generate(&env);
+    let untouched = Address::generate(&env);
+
+    let default = SalePolicy {
+        direct_enabled: true,
+        auction_enabled: true,
+        auction: crate::auction::default_auction_params(),
+        soroswap_router: None,
+    };
+    assert_eq!(client.get_sale_policy(&asset), default);
+
+    let mut policy = SalePolicy {
+        direct_enabled: false,
+        auction_enabled: true,
+        auction: AuctionParams {
+            duration_secs: 1_200,
+            start_price_bps: 10_500,
+            price_floor_bps: 9_000,
+            max_discount_bps: 1_000,
+            executor_reward_bps: 150,
+        },
+        soroswap_router: Some(env.register(LiquidationContract, (&admin,))),
+    };
+    client.set_sale_policy(&asset, &policy);
+    assert_eq!(client.get_sale_policy(&asset), policy);
+    assert_eq!(client.get_sale_policy(&untouched), default);
+
+    policy.soroswap_router = Some(env.register(LiquidationContract, (&admin,)));
+    client.set_sale_policy(&asset, &policy);
+    assert_eq!(client.get_sale_policy(&asset), policy);
+    client.set_sale_policy(&asset, &default);
+    assert_eq!(client.get_sale_policy(&asset), default);
+}
+
+#[test]
+fn test_sale_policy_requires_admin_auth() {
+    let (env, contract_id, _admin, _vault, _pool, _oracle) = seed_contract_without_mocked_auth();
+    let client = LiquidationContractClient::new(&env, &contract_id);
+    let asset = Address::generate(&env);
+    let default = client.get_sale_policy(&asset);
+    let mut policy = default.clone();
+    policy.direct_enabled = false;
+
+    assert!(matches!(
+        client.try_set_sale_policy(&asset, &policy),
+        Err(Err(_))
+    ));
+    assert_eq!(client.get_sale_policy(&asset), default);
+}
+
+#[test]
+fn test_sale_policy_rejects_invalid_bounds_and_router() {
+    let (env, contract_id, admin) = create_test_env_and_contract();
+    let (vault, pool, oracle) = create_test_addresses(&env);
+    let client = LiquidationContractClient::new(&env, &contract_id);
+    client.initialize(&admin, &vault, &pool, &oracle);
+    let asset = Address::generate(&env);
+    let default = client.get_sale_policy(&asset);
+    let params = default.auction.clone();
+
+    for invalid in [
+        AuctionParams {
+            duration_secs: 299,
+            ..params.clone()
+        },
+        AuctionParams {
+            duration_secs: 86_401,
+            ..params.clone()
+        },
+        AuctionParams {
+            start_price_bps: 11_001,
+            ..params.clone()
+        },
+        AuctionParams {
+            price_floor_bps: 7_999,
+            ..params.clone()
+        },
+        AuctionParams {
+            price_floor_bps: 4_999,
+            max_discount_bps: 5_001,
+            ..params.clone()
+        },
+        AuctionParams {
+            executor_reward_bps: 501,
+            ..params
+        },
+    ] {
+        let invalid = SalePolicy {
+            auction: invalid,
+            ..default.clone()
+        };
+        assert_eq!(
+            client.try_set_sale_policy(&asset, &invalid),
+            Err(Ok(EngineError::InvalidAuctionParams)),
+        );
+    }
+    for invalid in [Address::generate(&env), contract_id] {
+        let invalid = SalePolicy {
+            soroswap_router: Some(invalid),
+            ..default.clone()
+        };
+        assert_eq!(
+            client.try_set_sale_policy(&asset, &invalid),
+            Err(Ok(EngineError::InvalidAddress)),
+        );
+    }
+    assert_eq!(client.get_sale_policy(&asset), default);
 }

@@ -18,6 +18,7 @@ pub enum DataKey {
     LotVersion(Address),
     /// Market `(vault, pool)` binding for a persisted lot keyed by `lot_id`.
     LotMarket(u64),
+    SalePolicy(Address),
 }
 
 #[contracttype]
@@ -40,6 +41,21 @@ pub struct LiquidationResult {
 }
 
 #[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiquidationBasketPreview {
+    pub user: Address,
+    pub borrow_asset: Address,
+    pub debt: i128,
+    pub max_repay_amount: i128,
+    pub repay_amount: i128,
+    pub bonus: i128,
+    pub seized_value_quote: i128,
+    pub collateral_out: Vec<CollateralAsset>,
+    pub direct_available: bool,
+    pub active_lot_id: Option<u64>,
+}
+
+#[contracttype]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuctionStatus {
     Open,
@@ -58,6 +74,16 @@ pub struct AuctionParams {
     pub price_floor_bps: u32,
     pub max_discount_bps: u32,
     pub executor_reward_bps: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SalePolicy {
+    pub direct_enabled: bool,
+    pub auction_enabled: bool,
+    pub auction: AuctionParams,
+    /// None means no Soroswap venue is approved for this asset.
+    pub soroswap_router: Option<Address>,
 }
 
 #[contracttype]

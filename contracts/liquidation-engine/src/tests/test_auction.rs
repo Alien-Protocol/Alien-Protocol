@@ -14,7 +14,7 @@ use crate::auction::{
 use crate::errors::EngineError;
 use crate::storage::{AUCTION_TTL_EXTEND_LEDGERS, AUCTION_TTL_THRESHOLD_LEDGERS};
 use crate::types::{AuctionStatus, DataKey};
-use crate::{LiquidationContract, LiquidationContractClient};
+use crate::{AuctionBid, AuctionParams, LiquidationContract, LiquidationContractClient};
 
 const INTEREST_RATE_BPS: u32 = 800;
 const INITIAL_COLLATERAL_PRICE: i128 = 10_000_000; // $1.00
@@ -118,6 +118,162 @@ fn setup_position(liquidatable: bool) -> AuctionTestSetup {
         user,
         lp,
     }
+}
+
+fn add_second_collateral(s: &AuctionTestSetup) -> Address {
+    let asset = s
+        .env
+        .register_stellar_asset_contract_v2(Address::generate(&s.env))
+        .address();
+    s.vault
+        .add_supported_asset(&asset, &shared::AssetConfig::default());
+    s.oracle
+        .set_price(&s.admin, &asset, &CRASHED_COLLATERAL_PRICE, &1_000);
+    let amount = 100_000_000; // 10 tokens at $0.60
+    token::StellarAssetClient::new(&s.env, &asset).mint(&s.user, &amount);
+    s.vault.deposit(&s.user, &asset, &amount);
+    asset
+}
+
+#[test]
+fn test_open_auction_combines_asset_bounds_and_snapshots_terms() {
+    let s = setup_position(true);
+    let second = add_second_collateral(&s);
+    let mut first_policy = s.engine.get_sale_policy(&s.collateral_token);
+    first_policy.auction = AuctionParams {
+        duration_secs: 7_200,
+        start_price_bps: 10_200,
+        price_floor_bps: 7_000,
+        max_discount_bps: 3_000,
+        executor_reward_bps: 200,
+    };
+    s.engine.set_sale_policy(&s.collateral_token, &first_policy);
+    let mut second_policy = s.engine.get_sale_policy(&second);
+    second_policy.auction = AuctionParams {
+        duration_secs: 1_800,
+        start_price_bps: 10_500,
+        price_floor_bps: 9_000,
+        max_discount_bps: 1_000,
+        executor_reward_bps: 100,
+    };
+    s.engine.set_sale_policy(&second, &second_policy);
+
+    let lot = s.engine.open_auction(&s.user);
+    assert_eq!(lot.basket.len(), 2);
+    assert_eq!(
+        lot.params,
+        AuctionParams {
+            duration_secs: 7_200,
+            start_price_bps: 10_500,
+            price_floor_bps: 9_000,
+            max_discount_bps: 1_000,
+            executor_reward_bps: 100,
+        }
+    );
+    assert_eq!(lot.expires_at, lot.started_at + 7_200);
+
+    second_policy.auction.price_floor_bps = 9_500;
+    second_policy.auction.max_discount_bps = 500;
+    s.engine.set_sale_policy(&second, &second_policy);
+    assert_eq!(s.engine.get_auction_lot(&lot.lot_id), Some(lot.clone()));
+    assert_eq!(s.engine.get_auction_price_bps(&lot.lot_id), 10_500);
+
+    s.env.ledger().set_timestamp(lot.expires_at);
+    for asset in [&s.collateral_token, &second] {
+        s.oracle
+            .set_price(&s.admin, asset, &CRASHED_COLLATERAL_PRICE, &lot.expires_at);
+    }
+    let next = s.engine.open_auction(&s.user);
+    assert_eq!(next.params.price_floor_bps, 9_500);
+    assert_eq!(next.params.max_discount_bps, 500);
+}
+
+#[test]
+fn test_live_auction_policy_rejects_old_basket_minimum_and_can_reenable() {
+    let s = setup_position(true);
+    let second = add_second_collateral(&s);
+    let max_payment = 10_000_000;
+    let lot = s.engine.open_auction(&s.user);
+    let quote = s.engine.preview_auction_fill(&lot.lot_id, &max_payment);
+    assert_eq!(
+        quote.collateral_out.get(0).unwrap().asset,
+        s.collateral_token
+    );
+    let buyer = Address::generate(&s.env);
+    s.borrow_admin.mint(&buyer, &max_payment);
+    let terms = AuctionBid {
+        expected_version: lot.version,
+        max_payment,
+        min_collateral_out: quote.collateral_out.clone(),
+        deadline: lot.expires_at - 1,
+    };
+
+    let first_policy = s.engine.get_sale_policy(&s.collateral_token);
+    let disabled = crate::SalePolicy {
+        auction_enabled: false,
+        ..first_policy.clone()
+    };
+    s.engine.set_sale_policy(&s.collateral_token, &disabled);
+    let updated_quote = s.engine.preview_auction_fill(&lot.lot_id, &max_payment);
+    assert_eq!(updated_quote.collateral_out.get(0).unwrap().asset, second);
+    assert_eq!(
+        s.engine.try_bid_auction(&buyer, &lot.lot_id, &terms),
+        Err(Ok(EngineError::CollateralLimit)),
+    );
+    s.engine.set_sale_policy(&second, &disabled);
+    assert_eq!(
+        s.engine.try_preview_auction_fill(&lot.lot_id, &max_payment),
+        Err(Ok(EngineError::SaleRouteDisabled)),
+    );
+    assert_eq!(
+        s.engine.try_bid_auction(&buyer, &lot.lot_id, &terms),
+        Err(Ok(EngineError::SaleRouteDisabled)),
+    );
+    assert_eq!(s.engine.get_auction_lot(&lot.lot_id), Some(lot.clone()));
+    assert_eq!(s.borrow_client.balance(&buyer), max_payment);
+    assert_eq!(s.pool.get_user_debt(&s.user), BORROW_AMOUNT);
+
+    s.engine.set_sale_policy(&s.collateral_token, &first_policy);
+    assert_eq!(s.engine.bid_auction(&buyer, &lot.lot_id, &terms), quote);
+}
+
+#[test]
+fn test_disabled_routes_exclude_collateral_and_legacy_direct_still_settles() {
+    let s = setup_position(true);
+    let buyer = Address::generate(&s.env);
+    let payment = 10_000_000;
+    s.borrow_admin.mint(&buyer, &(payment * 2));
+    let legacy = s.engine.liquidate(&buyer, &s.user, &payment);
+    assert_eq!(legacy.repaid, payment);
+
+    let disabled = crate::SalePolicy {
+        direct_enabled: false,
+        auction_enabled: false,
+        auction: crate::auction::default_auction_params(),
+        soroswap_router: None,
+    };
+    s.engine.set_sale_policy(&s.collateral_token, &disabled);
+    assert_eq!(
+        s.engine.try_liquidate(&buyer, &s.user, &payment),
+        Err(Ok(EngineError::SaleRouteDisabled)),
+    );
+    assert_eq!(
+        s.engine.try_open_auction(&s.user),
+        Err(Ok(EngineError::SaleRouteDisabled)),
+    );
+
+    let second = add_second_collateral(&s);
+    let lot = s.engine.open_auction(&s.user);
+    assert_eq!(lot.basket.len(), 1);
+    assert_eq!(lot.basket.get(0).unwrap().asset, second);
+    let first_balance = s.collateral_client.balance(&buyer);
+    let settled = s.engine.liquidate(&buyer, &s.user, &payment);
+    assert_eq!(settled.repaid, payment);
+    assert_eq!(s.collateral_client.balance(&buyer), first_balance);
+    assert_eq!(
+        token::Client::new(&s.env, &second).balance(&buyer),
+        18_000_000
+    );
 }
 
 #[test]

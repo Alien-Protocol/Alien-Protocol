@@ -3,8 +3,8 @@ use soroban_sdk::{contract, contractimpl, Address, Env};
 
 use errors::EngineError;
 pub use types::{
-    AuctionBid, AuctionFillQuote, AuctionLot, AuctionStatus, LiquidationResult, SaleRoute,
-    SaleStatus,
+    AuctionBid, AuctionFillQuote, AuctionLot, AuctionParams, AuctionStatus,
+    LiquidationBasketPreview, LiquidationResult, SalePolicy, SaleRoute, SaleStatus,
 };
 
 #[contract]
@@ -47,6 +47,16 @@ impl LiquidationContract {
     /// address and then overwriting) or leaving it unset preserves the direct fill path.
     pub fn set_swap_router(env: Env, router: Address) -> Result<(), EngineError> {
         swap::admin_set_swap_router(env, router)
+    pub fn set_sale_policy(
+        env: Env,
+        asset: Address,
+        policy: SalePolicy,
+    ) -> Result<(), EngineError> {
+        admin::set_sale_policy(env, asset, policy)
+    }
+
+    pub fn get_sale_policy(env: Env, asset: Address) -> SalePolicy {
+        storage::get_sale_policy(&env, &asset)
     }
 
     pub fn get_admin(env: Env) -> Option<Address> {
@@ -93,6 +103,22 @@ impl LiquidationContract {
         deadline: u64,
     ) -> Result<LiquidationResult, EngineError> {
         liquidate::liquidate_via_swap(env, liquidator, user, max_repay_amount, deadline)
+    pub fn direct_buy(
+        env: Env,
+        buyer: Address,
+        user: Address,
+        max_repay_amount: i128,
+        min_collateral_out: soroban_sdk::Vec<shared::CollateralAsset>,
+        deadline: u64,
+    ) -> Result<LiquidationResult, EngineError> {
+        liquidate::direct_buy(
+            env,
+            buyer,
+            user,
+            max_repay_amount,
+            min_collateral_out,
+            deadline,
+        )
     }
 
     pub fn is_liquidatable(env: Env, user: Address) -> bool {
@@ -114,6 +140,14 @@ impl LiquidationContract {
             Ok(amount) => amount,
             Err(e) => soroban_sdk::panic_with_error!(&env, e),
         }
+    }
+
+    pub fn preview_liquidation(
+        env: Env,
+        user: Address,
+        max_repay_amount: i128,
+    ) -> Result<LiquidationBasketPreview, EngineError> {
+        liquidate::preview_liquidation(env, user, max_repay_amount)
     }
 
     pub fn bid_auction(
